@@ -2170,7 +2170,7 @@ dependencies = [
 [[package]]
 name = "egui-icon-pack"
 version = "0.1.0"
-source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=5e803babfb78613551f5e5031dbc2054e4405e59#5e803babfb78613551f5e5031dbc2054e4405e59"
+source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=162c41da3179cf1ede103f0b160cd1afd20d4952#162c41da3179cf1ede103f0b160cd1afd20d4952"
 dependencies = [
  "egui",
  "egui-icon-pack-build",
@@ -2181,7 +2181,7 @@ dependencies = [
 [[package]]
 name = "egui-icon-pack-build"
 version = "0.1.0"
-source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=5e803babfb78613551f5e5031dbc2054e4405e59#5e803babfb78613551f5e5031dbc2054e4405e59"
+source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=162c41da3179cf1ede103f0b160cd1afd20d4952#162c41da3179cf1ede103f0b160cd1afd20d4952"
 
 [[package]]
 name = "egui-ios"
@@ -2278,7 +2278,7 @@ dependencies = [
 [[package]]
 name = "egui-theme-kit"
 version = "0.1.0"
-source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=5e803babfb78613551f5e5031dbc2054e4405e59#5e803babfb78613551f5e5031dbc2054e4405e59"
+source = "git+https://github.com/shadowbrok3r/egui-theme-kit?rev=162c41da3179cf1ede103f0b160cd1afd20d4952#162c41da3179cf1ede103f0b160cd1afd20d4952"
 dependencies = [
  "anyhow",
  "egui",
