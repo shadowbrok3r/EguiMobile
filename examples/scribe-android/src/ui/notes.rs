@@ -387,6 +387,7 @@ pub fn list(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
         ui.add(egui::TextEdit::singleline(&mut app.search).hint_text("Search notes").desired_width(f32::INFINITY).id(egui::Id::unique("note search")));
     });
     ui.add_space(4.0);
+    super::sharing::offer(app, ui, host);
 
     if app.notes.is_empty() {
         ui.vertical_centered(|ui| {

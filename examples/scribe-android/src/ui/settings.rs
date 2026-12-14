@@ -5,6 +5,7 @@ use super::{action, card, detail_row, role, role_action, section_title, weak, wr
 use crate::app::{Confirm, ScribeApp};
 use crate::engine::{ModelStatus, SelfTest};
 use crate::models::{self, human_bytes, Phase, CATALOG};
+use local_whisper::{free_bytes, Place};
 use crate::settings::MicPath;
 use egui::{RichText, Ui};
 use egui_icon_pack::phosphor_regular as svg;
@@ -41,7 +42,10 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
     let (summary, colour) = model_summary(app);
     wrapped(ui, RichText::new(summary).size(13.0).color(role(ui, colour)));
     ui.add_space(2.0);
+    super::sharing::panel(app, ui, host);
+    ui.add_space(2.0);
 
+    let moving = app.status.as_ref().is_some_and(|s| s.sharing.as_ref().is_some_and(|s| s.result.is_none()));
     let install = app.status.as_ref().and_then(|s| s.install.clone());
     let installing = install.as_ref().filter(|i| i.result.is_none()).map(|i| i.name.clone());
     for spec in &CATALOG {
@@ -60,6 +64,12 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
                 });
             });
             weak(ui, format!("{} {} on the phone.", spec.blurb, human_bytes(spec.installed_bytes())));
+            if let Some((_, place)) = app.view.usable.iter().find(|(name, _)| name == spec.name) {
+                weak(ui, place_label(*place));
+            }
+            if let Some((_, why)) = app.view.trouble.iter().find(|(name, _)| name == spec.name) {
+                wrapped(ui, RichText::new(*why).size(13.0).color(role(ui, Role::Warning)));
+            }
 
             if let Some(active) = install.as_ref().filter(|i| i.name == spec.name) {
                 match &active.result {
@@ -105,7 +115,7 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
                         app.confirm = Some(Confirm::RemovePack(spec.name.to_string()));
                     }
                 } else {
-                    ui.add_enabled_ui(installing.is_none(), |ui| {
+                    ui.add_enabled_ui(installing.is_none() && !moving, |ui| {
                         if action(ui, svg::DOWNLOAD_SIMPLE, &format!("Download {}", human_bytes(spec.zip_bytes))).clicked() {
                             host.haptic(Haptic::Light);
                             engine.update_settings(|s| s.model = spec.name.to_string());
@@ -122,6 +132,9 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
     for name in app.packs.clone().iter().filter(|name| models::spec(name).is_none()) {
         card(ui, |ui| {
             detail_row(ui, name, if app.settings.model == *name { "In use" } else { "Installed" });
+            if let Some((_, place)) = app.view.usable.iter().find(|(pack, _)| pack == name) {
+                weak(ui, place_label(*place));
+            }
             ui.horizontal_wrapped(|ui| {
                 if app.settings.model != *name && action(ui, svg::CHECK, "Use this model").clicked() {
                     engine.update_settings(|s| s.model = name.clone());
@@ -133,6 +146,13 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
         });
     }
     weak(ui, "Models are Qualcomm's builds of OpenAI Whisper for this phone's NPU, downloaded once over Wi-Fi. Speech never leaves the device.");
+}
+
+fn place_label(place: Place) -> &'static str {
+    match place {
+        Place::Shared => "In the shared folder.",
+        Place::Private => "In Scribe's own folder.",
+    }
 }
 
 fn language_label(code: &str) -> String {
@@ -221,7 +241,7 @@ fn storage(app: &mut ScribeApp, ui: &mut Ui) {
     section_title(ui, "Storage");
     card(ui, |ui| {
         detail_row(ui, "Notes", format!("{} · {}", app.notes.len(), human_bytes(app.library_bytes)));
-        detail_row(ui, "Free space", models::free_bytes(&engine.paths.library).map_or_else(|| "?".into(), human_bytes));
+        detail_row(ui, "Free space", free_bytes(&engine.paths.library).map_or_else(|| "?".into(), human_bytes));
         weak(ui, format!("Recordings are 16 kHz WAV files in {}", engine.paths.library.display()));
         weak(ui, "They stay on the phone until you delete the note, so any note can be transcribed again. Uninstalling Scribe removes them.");
     });
@@ -333,7 +353,8 @@ fn debug(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
         });
 
         card(ui, |ui| {
-            weak(ui, format!("Models: {}", engine.paths.models.display()));
+            weak(ui, format!("Shared models: {} ({})", engine.paths.shared_models.display(), if status.all_files { "allowed" } else { "not allowed" }));
+            weak(ui, format!("Scribe's own models: {}", engine.paths.models.display()));
             weak(ui, format!("Native libraries: {}", engine.paths.native_libs.as_ref().map_or_else(|| "unknown".into(), |p| p.display().to_string())));
         });
 

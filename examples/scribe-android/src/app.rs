@@ -1,6 +1,6 @@
 //! The screen-side half of the app: one activity's view onto the process-wide [`Engine`].
 
-use crate::engine::{Engine, Paths, Status, RATE};
+use crate::engine::{Engine, PackView, Paths, Status, RATE};
 use crate::library::{Note, Seg};
 use crate::platform::{self, Player};
 use crate::settings::Settings;
@@ -70,6 +70,8 @@ pub struct ScribeApp {
     pub player: Player,
     /// Installed model pack names.
     pub packs: Vec<String>,
+    /// Where they are, and what is wrong with the ones that are not listed.
+    pub view: PackView,
     pub packs_stale: bool,
     packs_checked: Instant,
     pub confirm: Option<Confirm>,
@@ -110,6 +112,7 @@ impl ScribeApp {
             was_recording: None,
             player: Player::default(),
             packs: Vec::new(),
+            view: PackView::default(),
             packs_stale: true,
             packs_checked: Instant::now(),
             confirm: None,
@@ -142,7 +145,7 @@ impl ScribeApp {
         let root = shared.unwrap_or_else(|| private.clone());
         let native_libs = platform::native_lib_dir(host);
         let speaker_pack = platform::speaker_pack(&private, native_libs.as_deref());
-        Ok(Paths { settings: private.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs, documents, speaker_pack })
+        Ok(Paths { settings: private.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: local_whisper::shared_whisper_dir(), all_files: platform::all_files_access().unwrap_or(false), native_libs, documents, speaker_pack })
     }
 
     fn connect(&mut self, ctx: &egui::Context, host: &Host) {
@@ -159,6 +162,10 @@ impl ScribeApp {
         match Engine::global(|| paths) {
             Ok(engine) => {
                 engine.attach_ui(ctx.clone());
+                // The engine may be older than this activity, and than the last change to it.
+                if let Some(granted) = platform::all_files_access() {
+                    engine.set_all_files(granted);
+                }
                 self.settings = engine.settings();
                 self.settings.theme.apply(ctx, Density::Touch);
                 // A recording may already be running: this activity can be a replacement.
@@ -284,7 +291,8 @@ impl ScribeApp {
             self.library_bytes = engine.library.total_bytes();
         }
         if self.packs_stale || self.packs_checked.elapsed() > Duration::from_secs(3) {
-            self.packs = crate::models::installed(&engine.paths.models).iter().map(|pack| pack.name()).collect();
+            self.view = engine.pack_view();
+            self.packs = self.view.usable.iter().map(|(name, _)| name.clone()).collect();
             self.packs_checked = Instant::now();
             self.packs_stale = false;
         }
@@ -410,7 +418,11 @@ impl ScribeApp {
                 }
                 ("Delete this note?", detail, "Delete")
             }
-            Confirm::RemovePack(_) => ("Remove this model?", "It can be downloaded again. Notes are not affected.".to_string(), "Remove"),
+            Confirm::RemovePack(name) => {
+                let shared = self.view.usable.iter().any(|(pack, place)| pack == name && *place == local_whisper::Place::Shared);
+                let detail = if shared { "It is deleted from the shared folder, and other apps on this phone may use it too. It can be downloaded again. Notes are not affected." } else { "It can be downloaded again. Notes are not affected." };
+                ("Remove this model?", detail.to_string(), "Remove")
+            }
             Confirm::Retranscribe(_) => ("Transcribe again?", "The current text, including your edits, is replaced.".to_string(), "Transcribe"),
         };
         let mut decided = None;
@@ -492,7 +504,7 @@ impl ScribeApp {
         let Some(status) = self.status.as_ref() else { return Duration::from_millis(500) };
         if status.recording.is_some() || self.awaiting_mic.is_some() || self.player.is_playing() {
             Duration::from_millis(80)
-        } else if status.active.is_some() || status.voicing.is_some() || status.install.is_some() || self.toast.is_some() || self.detail.is_some() {
+        } else if status.active.is_some() || status.voicing.is_some() || status.install.is_some() || status.sharing.is_some() || self.toast.is_some() || self.detail.is_some() {
             Duration::from_millis(250)
         } else {
             Duration::from_secs(2)
@@ -591,6 +603,14 @@ impl EguiApp for ScribeApp {
         self.connect(ctx, host);
     }
 
+    fn on_resume(&mut self, _host: &Host) {
+        // Back from Android's settings, perhaps with the answer to All files access.
+        if let (Some(engine), Some(granted)) = (self.engine.as_ref(), platform::all_files_access()) {
+            engine.set_all_files(granted);
+        }
+        self.packs_stale = true;
+    }
+
     fn on_pause(&mut self, _host: &Host) {
         // Edits are written now: a paused activity may never get another frame.
         if let (Some(detail), Some(engine)) = (self.detail.as_mut(), self.engine.as_ref()) {
@@ -627,7 +647,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.simulate = true;
         settings.save(&root.join("settings.json")).unwrap();
-        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
+        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
         let ctx = egui::Context::default();
         overflow::install_with(&ctx, overflow::Policy::Report);
         let mut app = ScribeApp::with_engine(engine.clone());
@@ -651,6 +671,115 @@ mod tests {
             let reports = overflow::take_reports(ctx);
             assert!(reports.is_empty(), "{what} at {width} pt: {reports:#?}");
         }
+    }
+
+    /// One frame at phone width with `events`, and every text on it with where it is.
+    fn texts(app: &mut ScribeApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        fn collect(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((text.galley.text().to_string(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+                _ => {}
+            }
+        }
+        // Tall, so that nothing on a page is scrolled out of view.
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(411.0, 3_000.0))), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.screen(ui, &Host::new()));
+        output.textures_delta.clear();
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
+        found
+    }
+
+    fn shows(app: &mut ScribeApp, ctx: &egui::Context, part: &str) -> bool {
+        app.packs_stale = true;
+        texts(app, ctx, Vec::new());
+        texts(app, ctx, Vec::new()).iter().any(|(text, _)| text.contains(part))
+    }
+
+    fn tap(app: &mut ScribeApp, ctx: &egui::Context, label: &str) {
+        texts(app, ctx, Vec::new());
+        let shown = texts(app, ctx, Vec::new());
+        let pos = shown.iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("no {label:?} in {shown:#?}")).1.center();
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        texts(app, ctx, vec![egui::Event::PointerMoved(pos), press(true)]);
+        texts(app, ctx, vec![press(false)]);
+        texts(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    fn private_pack(root: &std::path::Path) {
+        let dir = root.join("whisper/a-pack-pushed-by-hand-with-a-long-name");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["encoder.bin", "decoder.bin", "WHISPER"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn the_shared_folder_is_offered_once_and_stays_in_settings() {
+        use crate::settings::ShareModels;
+        let (mut app, ctx, engine) = app_after("offer", private_pack);
+        lays_out(&mut app, &ctx, "notes list with the offer");
+        assert!(shows(&mut app, &ctx, "Share models with your other apps"));
+        tap(&mut app, &ctx, "Not now");
+        assert_eq!(engine.settings().share_models, ShareModels::Declined);
+        assert!(!shows(&mut app, &ctx, "Share models with your other apps"));
+        app.tab = Tab::Settings;
+        assert!(shows(&mut app, &ctx, "Share models with your other apps"));
+        assert!(!shows(&mut app, &ctx, "Not now"));
+        lays_out(&mut app, &ctx, "settings with the offer");
+
+        // Android's page: the answer is kept, so coming back with access starts the move.
+        tap(&mut app, &ctx, "Open Android's page");
+        assert_eq!(engine.settings().share_models, ShareModels::Accepted);
+        engine.set_all_files(true);
+        lays_out(&mut app, &ctx, "settings during or after the move");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !shows(&mut app, &ctx, "is in the shared folder now.") {
+            assert!(Instant::now() < deadline, "the move never finished");
+        }
+        tap(&mut app, &ctx, "Dismiss");
+        assert!(shows(&mut app, &ctx, "where your other apps can use them too"));
+        lays_out(&mut app, &ctx, "settings with shared models");
+
+        app.confirm = Some(Confirm::RemovePack("a-pack-pushed-by-hand-with-a-long-name".into()));
+        assert!(shows(&mut app, &ctx, "other apps on this phone may use it too"));
+        lays_out(&mut app, &ctx, "removing a shared model");
+        app.confirm = None;
+
+        engine.set_all_files(false);
+        assert!(shows(&mut app, &ctx, "Scribe is not allowed to read the shared folder"));
+        lays_out(&mut app, &ctx, "settings after access was taken away");
+    }
+
+    #[test]
+    fn with_access_the_offer_moves_at_once_but_not_during_a_recording() {
+        let (mut app, ctx, engine) = app_after("offer-now", private_pack);
+        engine.set_all_files(true);
+        record(&engine, 1);
+        app.tab = Tab::Settings;
+        assert!(shows(&mut app, &ctx, "Stop the recording first."));
+        tap(&mut app, &ctx, "Move now");
+        assert!(engine.status().sharing.is_none());
+        lays_out(&mut app, &ctx, "the offer during a recording");
+        engine.stop_recording();
+        engine.finalize_recording();
+        settle(&engine);
+        texts(&mut app, &ctx, Vec::new());
+        app.close_note();
+        app.tab = Tab::Notes;
+        tap(&mut app, &ctx, "Move now");
+        assert_eq!(app.tab, Tab::Settings);
+        assert!(engine.status().sharing.is_some());
+    }
+
+    #[test]
+    fn with_no_model_the_shared_folder_can_still_be_chosen() {
+        let (mut app, ctx, engine) = app("offer-empty");
+        assert!(!shows(&mut app, &ctx, "Share models with your other apps"));
+        app.tab = Tab::Settings;
+        tap(&mut app, &ctx, "Use the shared folder");
+        assert_eq!(engine.settings().share_models, crate::settings::ShareModels::Accepted);
     }
 
     fn record(engine: &Engine, seconds: usize) {

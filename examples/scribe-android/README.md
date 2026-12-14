@@ -29,10 +29,26 @@ compiled with them, so this app is not built by CI and is published from a machi
 ## Models
 
 Settings, Speech model downloads a pack (173 MB to 1.88 GB) from Qualcomm's public release
-bucket, resumes if interrupted, and checks the unpacked sizes. Packs live in
-`/sdcard/Android/data/com.kingsofalchemy.scribe/files/whisper/<name>/`;
-`scripts/whisper-push-pack.sh` puts one there over adb instead. Where the packs come from and
-why the release is pinned is in `scripts/whisper-export/README.md`.
+bucket, resumes if interrupted, and checks the unpacked sizes. Where the packs come from and why the
+release is pinned is in `scripts/whisper-export/README.md`.
+
+Packs are read from two places, the shared one first:
+
+| Folder | When |
+|---|---|
+| `/sdcard/ComfyUI/whisper/<name>/` | All files access is on for Scribe. Any other app with that access reads the same files, and they survive uninstalling. |
+| `/sdcard/Android/data/com.kingsofalchemy.scribe/files/whisper/<name>/` | Always. Only Scribe reads it, and it goes with the app. |
+
+New downloads go to the shared folder when Scribe can write there. An installed pack is moved
+there once the offer on the notes list, or in Settings, has been accepted; the answer is kept as
+`share_models`, so a move cut short goes on at the next start. Moving waits while a recording
+runs or the NPU has the pack open. The folder contract, the descriptor and the steps of a move
+are in `crates/local-whisper/README.md`; `src/engine/packs.rs` is Scribe's side of it. The
+permission is asked of Android at start and on every resume. Taken away again, the shared packs
+disappear from the list until it is back, and nothing is deleted.
+
+`scripts/whisper-push-pack.sh` puts a pack on the phone over adb: into Scribe's own folder, or
+with `--shared` into the shared one.
 
 ## How it works
 
@@ -102,7 +118,7 @@ why the release is pinned is in `scripts/whisper-export/README.md`.
 
 ```sh
 cargo test -p scribe_android          # storage, engine, and every screen laid out at phone widths
-cargo test -p local-whisper           # features, decoding rules, long-form seek, vocabulary
+cargo test -p local-whisper           # features, decoding rules, long-form seek, vocabulary, pack folders and moves
 cargo test -p local-speaker           # fbank against Kaldi, window planning, the grouping
 (cd tests/whisper-host && cargo test) # both pipelines against real weights; needs the ONNX exports
 ```

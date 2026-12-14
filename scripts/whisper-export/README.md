@@ -8,8 +8,8 @@ so the Rust pipeline can be tested without a phone.
 
 ## Packs
 
-A pack is a directory holding `encoder.bin`, `decoder.bin` and an empty `WHISPER` marker. The
-two graphs are the contents of an AI Hub `qnn_context_binary` release zip:
+A pack is a directory holding `encoder.bin`, `decoder.bin`, an empty `WHISPER` marker and, where
+an app installed it, a `pack.json` descriptor (`crates/local-whisper/README.md`). The two graphs are the contents of an AI Hub `qnn_context_binary` release zip:
 
 ```
 https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/<id>/releases/v0.62.2/<id>-qnn_context_binary-float-qualcomm_snapdragon_8_elite_gen5_for_galaxy.zip
@@ -29,7 +29,7 @@ least as new as the compiler that built it. v0.62.2 is the last release compiled
 `scripts/qnn-stage-libs.sh` refuses. Moving the pin means moving the bundled runtime first.
 
 The Scribe app downloads and unpacks these itself (Settings, Speech model). To put one on a
-phone over adb instead:
+phone over adb instead (`--shared` for the folder all apps read):
 
 ```sh
 scripts/whisper-push-pack.sh whisper-large-v3-turbo ~/Documents/Ai/whisper/packs-src/whisper_large_v3_turbo/*/

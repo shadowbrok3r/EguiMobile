@@ -6,13 +6,15 @@
 # the app's own /sdcard directory, which adb can write and the app reads with no permission.
 #
 # Usage:
-#   scripts/whisper-push-pack.sh [--tcp HOST:PORT] [--serial SERIAL] [--pkg PKG] <name> <dir-with-the-two-bins>
+#   scripts/whisper-push-pack.sh [--tcp HOST:PORT] [--serial SERIAL] [--pkg PKG | --shared] <name> <dir-with-the-two-bins>
 #   scripts/whisper-push-pack.sh whisper-large-v3-turbo ~/Documents/Ai/whisper/packs-src/whisper_large_v3_turbo/*/
 #
 # <name> is the pack's directory name on the phone; the catalog's are whisper-large-v3-turbo,
 # whisper-small and whisper-base. Any other name shows up in Settings as a hand-installed pack.
+# --shared puts it in /sdcard/ComfyUI/whisper, for every app with All files access.
 set -euo pipefail
 
+SHARED=""
 PKG="com.kingsofalchemy.scribe"
 TCP=""
 SERIAL=""
@@ -22,6 +24,7 @@ while [ $# -gt 0 ]; do
     --tcp) TCP="$2"; shift 2 ;;
     --serial|-s) SERIAL="$2"; shift 2 ;;
     --pkg) PKG="$2"; shift 2 ;;
+    --shared) SHARED=1; shift ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) ARGS+=("$1"); shift ;;
   esac
@@ -40,7 +43,18 @@ ADB="$SDK/platform-tools/adb"; [ -x "$ADB" ] || ADB="adb"
 source "$HERE/adb-target.sh"
 adb_resolve_target
 
-DEST="/sdcard/Android/data/$PKG/files/whisper/$NAME"
+FINAL="/sdcard/Android/data/$PKG/files/whisper/$NAME"
+DEST="$FINAL"
+if [ -n "$SHARED" ]; then
+  FINAL="/sdcard/ComfyUI/whisper/$NAME"
+  if "${ADBS[@]}" shell "[ -e '$FINAL' ]"; then
+    echo "$FINAL is already there; remove it first" >&2
+    exit 1
+  fi
+  # A hidden name until it is whole: other apps read this folder.
+  DEST="/sdcard/ComfyUI/whisper/.$NAME.adb.partial"
+  "${ADBS[@]}" shell "rm -rf '$DEST'"
+fi
 # The marker goes last: until it exists the app treats the directory as an unfinished install.
 "${ADBS[@]}" shell "rm -f '$DEST/WHISPER'; mkdir -p '$DEST'"
 for f in encoder.bin decoder.bin; do
@@ -48,5 +62,6 @@ for f in encoder.bin decoder.bin; do
   "${ADBS[@]}" push "$SRC/$f" "$DEST/$f"
 done
 "${ADBS[@]}" shell "touch '$DEST/WHISPER'"
-echo "pack on device: $DEST"
-"${ADBS[@]}" shell ls -l "$DEST"
+[ "$DEST" = "$FINAL" ] || "${ADBS[@]}" shell "mv '$DEST' '$FINAL'"
+echo "pack on device: $FINAL"
+"${ADBS[@]}" shell ls -l "$FINAL"

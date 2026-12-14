@@ -82,6 +82,45 @@ mod imp {
         host.open_app_settings();
     }
 
+    /// Whether this Android has the All files access setting (Android 11 and later).
+    pub fn all_files_supported() -> bool {
+        static SDK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        if let Some(sdk) = SDK.get() {
+            return *sdk >= 30;
+        }
+        let sdk = egui_mobile::with_native_activity(|env, _| env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i());
+        sdk.is_some_and(|sdk| *SDK.get_or_init(|| sdk) >= 30)
+    }
+
+    /// Whether the app has All files access now; `None` where Android did not answer.
+    pub fn all_files_access() -> Option<bool> {
+        if !all_files_supported() {
+            return Some(false);
+        }
+        egui_mobile::with_native_activity(|env, _| env.call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?.z())
+    }
+
+    /// Open Android's All files access page for this app, or the list of apps where it has none.
+    pub fn open_all_files_page(host: &egui_mobile::Host) {
+        use egui_mobile::HostExt;
+        use jni::objects::JValue;
+        let opened = egui_mobile::with_native_activity(|env, activity| {
+            let package = env.call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+            let scheme = env.new_string("package")?;
+            let none = jni::objects::JObject::null();
+            let uri = env.call_static_method("android/net/Uri", "fromParts", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;", &[(&scheme).into(), (&package).into(), (&none).into()])?.l()?;
+            let action = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[(&action).into(), (&uri).into()])?;
+            // FLAG_ACTIVITY_NEW_TASK.
+            env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0000)])?;
+            env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[(&intent).into()])?;
+            Ok(())
+        });
+        if opened.is_none() {
+            host.open_settings("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION");
+        }
+    }
+
     /// Hand a recording to the share sheet as audio.
     pub fn share_audio(host: &egui_mobile::Host, path: &std::path::Path, name: &str) {
         use egui_mobile::HostExt;
@@ -345,6 +384,17 @@ mod imp {
     pub fn request_notifications(_host: &egui_mobile::Host) {}
 
     pub fn open_app_settings(_host: &egui_mobile::Host) {}
+
+    pub fn all_files_supported() -> bool {
+        true
+    }
+
+    /// There is no such permission to ask about; the engine keeps what it was started with.
+    pub fn all_files_access() -> Option<bool> {
+        None
+    }
+
+    pub fn open_all_files_page(_host: &egui_mobile::Host) {}
 
     pub fn share_audio(_host: &egui_mobile::Host, _path: &std::path::Path, _name: &str) {}
 

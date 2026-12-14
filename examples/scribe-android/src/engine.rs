@@ -11,10 +11,14 @@
 //! samples go from the service's thread straight to disk, so a slow or failed transcription
 //! costs text, never audio.
 
+mod packs;
+
+pub use packs::{label as model_label, PackView, SharingStatus};
+
 use crate::export::Exporter;
 use crate::guard::Guard;
 use crate::library::{Library, Note, NoteState, Seg};
-use crate::models::{self, ModelSpec};
+use crate::models;
 use crate::platform::{self, MicEvent, MicSink};
 use crate::resample::Resampler;
 use crate::settings::Settings;
@@ -56,7 +60,12 @@ const VOICES_PAUSED: &str = "Speaker labelling is paused: the app closed while t
 pub struct Paths {
     pub settings: PathBuf,
     pub library: PathBuf,
+    /// Model packs only this app can read.
     pub models: PathBuf,
+    /// Model packs every app with All files access can read.
+    pub shared_models: PathBuf,
+    /// Whether this app had that access when it started.
+    pub all_files: bool,
     /// Where the APK's bundled `.so` files were unpacked; `None` off Android.
     pub native_libs: Option<PathBuf>,
     /// The folder finished notes are also kept in as text files; `None` where the phone's
@@ -366,6 +375,8 @@ struct Shared {
     stats: Stats,
     selftest: SelfTest,
     install: Option<Install>,
+    /// Packs on their way to the shared folder, or how that ended.
+    sharing: Option<packs::Sharing>,
     notice: Option<String>,
     /// Why the last text file could not be written; cleared by the next that is.
     export_error: Option<String>,
@@ -401,6 +412,9 @@ pub struct Status {
     pub recording: Option<LiveStatus>,
     pub selftest: SelfTest,
     pub install: Option<InstallStatus>,
+    pub sharing: Option<SharingStatus>,
+    /// Whether the shared model folder may be read.
+    pub all_files: bool,
     pub export_error: Option<String>,
     /// Notes waiting for their speaker pass.
     pub voices: Vec<String>,
@@ -455,10 +469,18 @@ pub struct Engine {
     /// while the service is told to hold or go: nothing decided about the last capture may be
     /// acted on once the next recording exists.
     mic: Mutex<()>,
+    /// Whether Android lets the app read the shared model folder.
+    all_files: AtomicBool,
+    /// The pack directory the NPU has open. Held while a pack is chosen and while one is renamed.
+    open_pack: Mutex<Option<PathBuf>>,
+    /// Held by whatever writes to the model folders.
+    pack_work: Mutex<()>,
     guard: Guard,
     /// The same breadcrumb for the speaker network, kept apart: a network that takes the
     /// process down must cost speaker labels, not transcription.
     voice_guard: Guard,
+    #[cfg(test)]
+    move_test: packs::MoveTest,
     /// Milliseconds the scripted engine spends on each decoder run.
     #[cfg(test)]
     sim_step: AtomicU64,
@@ -521,6 +543,7 @@ impl Engine {
                 stats: Stats::default(),
                 selftest: SelfTest::Idle,
                 install: None,
+                sharing: None,
                 notice: if paused { Some(PAUSED.to_string()) } else { voices_paused.clone() },
                 export_error: None,
                 voices: owed,
@@ -533,8 +556,13 @@ impl Engine {
             ui: Mutex::new(None),
             notes: Mutex::new(()),
             mic: Mutex::new(()),
+            all_files: AtomicBool::new(paths.all_files),
+            open_pack: Mutex::new(None),
+            pack_work: Mutex::new(()),
             guard,
             voice_guard,
+            #[cfg(test)]
+            move_test: packs::MoveTest::default(),
             #[cfg(test)]
             sim_step: AtomicU64::new(0),
             #[cfg(test)]
@@ -556,6 +584,7 @@ impl Engine {
         std::thread::Builder::new().name("scribe-mic".into()).spawn(move || watcher.watch())?;
         // Notes finished by an earlier build, or while text files were switched off.
         engine.export_all();
+        engine.settle_packs();
         Ok(engine)
     }
 
@@ -638,6 +667,8 @@ impl Engine {
                 let (done, total) = i.progress.bytes();
                 InstallStatus { name: i.name.clone(), phase: i.progress.phase(), done, total, result: i.result.clone() }
             }),
+            sharing: shared.sharing.as_ref().map(packs::Sharing::status),
+            all_files: self.all_files.load(Ordering::Relaxed),
             export_error: shared.export_error.clone(),
             voices: shared.voices.iter().map(|(id, _)| id.clone()).collect(),
             voicing: shared.voicing.as_ref().map(|v| (v.id.clone(), v.done, v.total)),
@@ -1113,69 +1144,6 @@ impl Engine {
         self.wake.notify_all();
     }
 
-    // ── Model packs ──────────────────────────────────────────────────────────
-
-    /// Download and install a pack in the background.
-    pub fn install(self: &Arc<Self>, spec: &'static ModelSpec) {
-        let progress = Arc::new(models::Progress::default());
-        {
-            let mut shared = self.lock();
-            if shared.install.as_ref().is_some_and(|i| i.result.is_none()) {
-                return;
-            }
-            shared.install = Some(Install { name: spec.name.to_string(), progress: progress.clone(), result: None });
-        }
-        self.log.info(format!("installing {}", spec.name));
-        let engine = self.clone();
-        std::thread::spawn(move || {
-            let result = models::install(spec, &engine.paths.models, &progress).map(|_| ());
-            match &result {
-                Ok(()) => engine.log.info(format!("installed {}", spec.name)),
-                Err(e) => engine.log.warn(format!("install of {}: {e}", spec.name)),
-            }
-            let installed = result.is_ok();
-            {
-                let mut shared = engine.lock();
-                if let Some(install) = shared.install.as_mut() {
-                    install.result = Some(result);
-                }
-                if installed {
-                    shared.blocked = false;
-                    shared.reselect = true;
-                }
-            }
-            if installed && engine.settings().auto_transcribe {
-                engine.transcribe_pending();
-            }
-            engine.wake.notify_all();
-            engine.repaint();
-        });
-    }
-
-    pub fn cancel_install(&self) {
-        if let Some(install) = self.lock().install.as_ref() {
-            install.progress.cancel();
-        }
-    }
-
-    /// Forget a finished install's result once the screen has shown it.
-    pub fn dismiss_install(&self) {
-        let mut shared = self.lock();
-        if shared.install.as_ref().is_some_and(|i| i.result.is_some()) {
-            shared.install = None;
-        }
-    }
-
-    pub fn remove_pack(&self, name: &str) -> Result<(), String> {
-        if matches!(&self.lock().model, ModelStatus::Ready(loaded) if loaded.name == name) {
-            return Err("Unload the model before removing it.".into());
-        }
-        let pack = models::installed(&self.paths.models).into_iter().find(|p| p.name() == name).ok_or("That model is not installed.")?;
-        models::remove(&pack).map_err(|e| format!("Could not remove {name}: {e}"))?;
-        self.repaint();
-        Ok(())
-    }
-
     // ── The worker ───────────────────────────────────────────────────────────
 
     fn wait(&self, duration: Duration) {
@@ -1328,11 +1296,12 @@ impl Engine {
             self.set_model(ModelStatus::Idle);
             return;
         }
-        let Some(pack) = models::choose(&self.paths.models, &settings.model) else {
+        // Open until this session is over, which no move or removal of the pack gets past.
+        let Some(open) = self.open_pack(&settings.model) else {
             self.block(ModelStatus::Missing);
             return;
         };
-        let name = pack.name();
+        let (pack, name) = (&open.pack, open.pack.name());
         self.set_model(ModelStatus::Loading(name.clone()));
         let started = Instant::now();
         let outcome = (|| -> Result<(), String> {
@@ -1347,7 +1316,7 @@ impl Engine {
             // Declared before the engine, so the vote outlives the contexts and not the session.
             let mut power = Burst { session: &session, vote: None, log: &self.log, warned: false };
             power.set(true);
-            let mut engine = QnnEngine::load(&session, &libs.system, &pack).map_err(|e| format!("{name}: {e}"))?;
+            let mut engine = QnnEngine::load(&session, &libs.system, pack).map_err(|e| format!("{name}: {e}"))?;
             drop(loading);
             let load_ms = started.elapsed().as_millis() as u64;
             self.log.info(format!("{name} loaded in {load_ms} ms: {}; {}", engine.dims().summary(), engine.provenance()));
@@ -1409,7 +1378,7 @@ impl Engine {
                 preferred = settings.model.clone();
                 // A preference matters once it changes which pack would be loaded: one still
                 // downloading leaves this one serving, and takes over when it has landed.
-                if real && models::choose(&self.paths.models, &preferred).is_none_or(|pack| pack.name() != name) {
+                if real && self.choose_pack(&preferred).is_none_or(|found| found.name() != name) {
                     break;
                 }
             }
@@ -1950,7 +1919,7 @@ mod tests {
         settings.simulate = true;
         edit(&mut settings);
         settings.save(&root.join("settings.json")).unwrap();
-        Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap()
+        Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap()
     }
 
     fn speech(seconds: usize) -> Vec<i16> {
@@ -2149,7 +2118,7 @@ mod tests {
         settings.save(&root.join("settings.json")).unwrap();
         // A file where the folder should be, as on a phone that refuses the app its Documents.
         std::fs::write(root.join("Documents"), b"").unwrap();
-        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
+        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
         for _ in 0..2 {
             let mut sink = engine.prepare_recording().unwrap();
             sink(&speech(4), RATE);
@@ -2341,7 +2310,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.simulate = true;
         settings.save(&root.join("settings.json")).unwrap();
-        let paths = || Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None };
+        let paths = || Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None };
 
         let engine = Engine::start(paths()).unwrap();
         wait_for(&engine, "the owed pass", |s| s.idle() && engine.library.load(&note.id).is_ok_and(|n| n.speakers.is_some()));
@@ -2571,7 +2540,7 @@ mod tests {
         // The last process died with the NPU busy, for the second time running.
         std::fs::write(root.join("engine-guard.json"), r#"{"busy":"loading whisper-base","strikes":1}"#).unwrap();
 
-        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
+        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
         let status = engine.status();
         assert!(status.blocked && status.queue.is_empty(), "{status:?}");
         assert!(matches!(status.model, ModelStatus::Paused(_)));
@@ -2693,7 +2662,7 @@ mod tests {
         (old.state, old.segments) = (NoteState::Done, vec![Seg { start: 0.0, end: 2.0, text: "From before.".into(), speaker: None }]);
         library.save(&old).unwrap();
 
-        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
+        let engine = Engine::start(Paths { settings: root.join("settings.json"), library: root.join("notes"), models: root.join("whisper"), shared_models: root.join("ComfyUI/whisper"), all_files: false, native_libs: None, documents: Some(root.join("Documents").join("Scribe")), speaker_pack: None }).unwrap();
         wait_for(&engine, "the recovered note", |s| s.queue.is_empty() && s.active.is_none() && s.stats.windows > 0);
         let note = engine.library.load(&note.id).unwrap();
         assert_eq!((note.state, note.duration_ms), (NoteState::Done, 6_000));

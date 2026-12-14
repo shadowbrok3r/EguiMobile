@@ -4239,11 +4239,14 @@ dependencies = [
 name = "local-whisper"
 version = "0.1.4"
 dependencies = [
+ "libc",
  "log",
  "memmap2",
  "miniz_oxide 0.8.9",
  "qnn-rs",
  "realfft",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -6583,7 +6586,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scribe_android"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "android-activity",
  "android_logger",
