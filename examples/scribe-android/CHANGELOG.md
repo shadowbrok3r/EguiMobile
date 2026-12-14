@@ -2,7 +2,7 @@
 
 ## v0.3.0 — 2026-12-14
 
-Speech models can now be kept in one public folder, ComfyUI/whisper on the phone's storage, so that other apps use the same files instead of keeping their own copy. If a model is installed, Scribe offers once to move it there. Android has to allow it: the button opens the All files access page for Scribe, and the move starts when you come back. The copy is checked before the old one is deleted, the move waits while you record, and it starts again by itself if the app is closed half way. New downloads go to the shared folder too. Without the permission everything stays as it was. Notes and recordings are not moved. Removing a model in Settings now says when other apps may be using it.
+Speech models can now be kept in one public folder, ComfyUI/whisper on the phone's storage, so that other apps use the same files instead of keeping their own copy. If a model is installed, Scribe offers once to move it there. Android has to allow it: the button opens the All files access page for Scribe, and the move starts when you come back. The copy is checked before the old one is deleted, the move waits while you record, and it starts again by itself if the app is closed half way. New downloads go to the shared folder too. Without the permission everything stays as it was. Notes and recordings are not moved. A shared copy Scribe cannot use, because it is damaged, a different version or made for another phone, is named in Settings and never replaces Scribe's own. If you cancel the move it does not start again by itself. Removing a model in Settings now says which folder it goes from and when other apps may be using it.
 
 ## v0.2.2 — 2026-11-11
 

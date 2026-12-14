@@ -32,7 +32,8 @@ Settings, Speech model downloads a pack (173 MB to 1.88 GB) from Qualcomm's publ
 bucket, resumes if interrupted, and checks the unpacked sizes. Where the packs come from and why the
 release is pinned is in `scripts/whisper-export/README.md`.
 
-Packs are read from two places, the shared one first:
+Packs are read from two places. A model in both is loaded from Scribe's own folder, until the move
+has found the two the same and deleted that copy:
 
 | Folder | When |
 |---|---|
@@ -42,7 +43,10 @@ Packs are read from two places, the shared one first:
 New downloads go to the shared folder when Scribe can write there. An installed pack is moved
 there once the offer on the notes list, or in Settings, has been accepted; the answer is kept as
 `share_models`, so a move cut short goes on at the next start. Moving waits while a recording
-runs or the NPU has the pack open. The folder contract, the descriptor and the steps of a move
+runs or the NPU has the pack open. Cancelling a move, or a shared copy that is different or made for
+another phone, ends that until the button in Settings is used. A shared copy of a catalog model is
+used only with the release's sizes; Settings says what is wrong with one that is not, and can
+remove it without touching Scribe's own. The folder contract, the descriptor and the steps of a move
 are in `crates/local-whisper/README.md`; `src/engine/packs.rs` is Scribe's side of it. The
 permission is asked of Android at start and on every resume. Taken away again, the shared packs
 disappear from the list until it is back, and nothing is deleted.

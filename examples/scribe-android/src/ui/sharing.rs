@@ -141,6 +141,7 @@ fn moving(app: &mut ScribeApp, ui: &mut Ui, sharing: &SharingStatus) {
             ui.horizontal_wrapped(|ui| {
                 if result.is_err() && action(ui, svg::ARROWS_CLOCKWISE, "Try again").clicked() {
                     engine.dismiss_sharing();
+                    engine.update_settings(|s| s.share_models = ShareModels::Accepted);
                     engine.share_models();
                 }
                 if action(ui, svg::X, "Dismiss").clicked() {

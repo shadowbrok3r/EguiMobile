@@ -39,7 +39,7 @@ impl Row {
 /// A question that needs a yes before something is thrown away.
 pub enum Confirm {
     DeleteNote(String),
-    RemovePack(String),
+    RemovePack(String, local_whisper::Place),
     Retranscribe(String),
 }
 
@@ -418,10 +418,13 @@ impl ScribeApp {
                 }
                 ("Delete this note?", detail, "Delete")
             }
-            Confirm::RemovePack(name) => {
-                let shared = self.view.usable.iter().any(|(pack, place)| pack == name && *place == local_whisper::Place::Shared);
-                let detail = if shared { "It is deleted from the shared folder, and other apps on this phone may use it too. It can be downloaded again. Notes are not affected." } else { "It can be downloaded again. Notes are not affected." };
-                ("Remove this model?", detail.to_string(), "Remove")
+            Confirm::RemovePack(name, place) => {
+                let own = self.view.private.iter().any(|(pack, _)| pack == name);
+                let (what, rest) = match place {
+                    local_whisper::Place::Shared => ("It is deleted from the shared folder, and other apps on this phone may use it too.", if own { "Scribe's own copy stays." } else { "It can be downloaded again." }),
+                    local_whisper::Place::Private => ("It is deleted from Scribe's own folder.", if self.view.shared.contains(name) { "The copy in the shared folder stays." } else { "It can be downloaded again." }),
+                };
+                ("Remove this model?", format!("{what} {rest} Notes are not affected."), "Remove")
             }
             Confirm::Retranscribe(_) => ("Transcribe again?", "The current text, including your edits, is replaced.".to_string(), "Transcribe"),
         };
@@ -461,8 +464,8 @@ impl ScribeApp {
                     self.say(reason);
                 }
             }
-            Confirm::RemovePack(name) => {
-                match engine.remove_pack(&name) {
+            Confirm::RemovePack(name, place) => {
+                match engine.remove_pack(&name, place) {
                     Ok(()) => self.say("Model removed."),
                     Err(reason) => self.say(reason),
                 }
@@ -742,7 +745,7 @@ mod tests {
         assert!(shows(&mut app, &ctx, "where your other apps can use them too"));
         lays_out(&mut app, &ctx, "settings with shared models");
 
-        app.confirm = Some(Confirm::RemovePack("a-pack-pushed-by-hand-with-a-long-name".into()));
+        app.confirm = Some(Confirm::RemovePack("a-pack-pushed-by-hand-with-a-long-name".into(), local_whisper::Place::Shared));
         assert!(shows(&mut app, &ctx, "other apps on this phone may use it too"));
         lays_out(&mut app, &ctx, "removing a shared model");
         app.confirm = None;
@@ -771,6 +774,34 @@ mod tests {
         tap(&mut app, &ctx, "Move now");
         assert_eq!(app.tab, Tab::Settings);
         assert!(engine.status().sharing.is_some());
+    }
+
+    #[test]
+    fn a_shared_copy_that_cannot_be_used_is_removed_without_touching_scribes_own() {
+        let (mut app, ctx, engine) = app_after("trouble", |root| {
+            for (folder, encoder) in [("whisper", crate::models::CATALOG[2].encoder_bytes), ("ComfyUI/whisper", 3)] {
+                let dir = root.join(folder).join("whisper-base");
+                std::fs::create_dir_all(&dir).unwrap();
+                for (name, bytes) in [("encoder.bin", encoder), ("decoder.bin", crate::models::CATALOG[2].decoder_bytes)] {
+                    std::fs::File::create(dir.join(name)).unwrap().set_len(bytes).unwrap();
+                }
+                std::fs::write(dir.join("WHISPER"), b"").unwrap();
+            }
+        });
+        engine.set_all_files(true);
+        app.packs_stale = true;
+        app.tab = Tab::Settings;
+        assert!(shows(&mut app, &ctx, "different version. Scribe uses its own copy."));
+        lays_out(&mut app, &ctx, "settings with an unusable shared model");
+        tap(&mut app, &ctx, "Remove shared copy");
+        assert!(shows(&mut app, &ctx, "may use it too. Scribe's own copy stays."));
+        lays_out(&mut app, &ctx, "removing an unusable shared model");
+        engine.remove_pack("whisper-base", local_whisper::Place::Shared).unwrap();
+        app.confirm = Some(Confirm::RemovePack("whisper-base".into(), local_whisper::Place::Private));
+        app.packs_stale = true;
+        assert!(shows(&mut app, &ctx, "Scribe's own folder. It can be downloaded again."));
+        assert_eq!(app.view.usable, [("whisper-base".to_string(), local_whisper::Place::Private)]);
+        assert!(app.view.trouble.is_empty());
     }
 
     #[test]

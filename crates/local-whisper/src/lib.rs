@@ -51,6 +51,6 @@ pub use mel::{MelFrontEnd, CHUNK_SAMPLES, N_FRAMES, SAMPLE_RATE};
 pub use pack::{WhisperPack, DECODER, ENCODER, MARKER};
 pub use qnn::QnnEngine;
 pub use relocate::{MoveError, Moved, Mover, Step};
-pub use store::{free_bytes, shared_whisper_dir, Found, Landed, PackInfo, Place, Runtime, State, Store, DESCRIPTOR, SHARED_MODELS, WHISPER_DIR};
+pub use store::{free_bytes, shared_whisper_dir, Found, Landed, PackInfo, Place, Runtime, State, Store, Unusable, DESCRIPTOR, SHARED_MODELS, WHISPER_DIR};
 pub use qnn_rs::{fastrpc_available, prepare_htp_env, Backend, BurstVote, Context as QnnContext, ContextOpts, QnnSystem, Session};
 pub use vocab::{Vocab, LANGUAGES};

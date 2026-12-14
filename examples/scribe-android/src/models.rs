@@ -7,7 +7,7 @@
 //! are built with 2.50 and would be refused.
 
 use local_whisper::store::{seal, FORMAT};
-use local_whisper::{free_bytes, Landed, PackInfo, Place, Runtime, State, Store, DECODER, ENCODER};
+use local_whisper::{free_bytes, Landed, PackInfo, Place, Runtime, Store, Unusable, DECODER, ENCODER};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -99,7 +99,7 @@ pub fn order() -> Vec<&'static str> {
 
 /// The folders packs are read from; `shared` only while Android lets the app read it.
 pub fn store(shared: Option<PathBuf>, private: &Path) -> Store {
-    Store::new(shared, private, "scribe")
+    Store::new(shared, private, "scribe").expecting(|name| spec(name).map(ModelSpec::info))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +268,9 @@ pub fn unpack(zip: &Path, store: &Store, place: Place, spec: &ModelSpec, progres
         // Up to two gigabytes nobody would ever see or reclaim: gone whichever way it failed.
         let _ = std::fs::remove_dir_all(&staging);
     }
+    if matches!(result, Ok(Landed::AlreadyThere)) && store.check(place, spec.name, &RUNTIME).is_err() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "another app put a different copy in the shared folder; resume to keep this one in Scribe's own folder"));
+    }
     result.map(|_| ())
 }
 
@@ -305,12 +308,15 @@ fn unpack_into(zip: &Path, staging: &Path, spec: &ModelSpec, progress: &Progress
 }
 
 /// Why the shared folder's copy of a model is of no use here, if it is there and is not.
-pub fn shared_trouble(store: &Store, name: &str) -> Option<&'static str> {
-    match store.state(Place::Shared, name) {
-        State::Broken(_) => Some("The copy in the shared folder is damaged. Downloading it again replaces it."),
-        State::Complete if !store.at(Place::Shared).iter().any(|found| found.name() == name && found.runs_on(&RUNTIME)) => Some("The copy in the shared folder is made for another phone or a newer app. Scribe keeps its own copy."),
-        _ => None,
-    }
+pub fn shared_trouble(store: &Store, name: &str) -> Option<String> {
+    let (what, without) = match store.check(Place::Shared, name, &RUNTIME) {
+        Err(Unusable::Broken(_)) => ("The copy in the shared folder is damaged.", "Downloading it again replaces it."),
+        Err(Unusable::Unfit) => ("The copy in the shared folder is made for another phone or a newer app.", "Scribe needs its own download."),
+        Err(Unusable::Unexpected(_)) => ("The copy in the shared folder is incomplete or a different version.", "Scribe needs its own download."),
+        Ok(_) | Err(Unusable::Absent | Unusable::Unfinished) => return None,
+    };
+    let own = store.check(Place::Private, name, &RUNTIME).is_ok();
+    Some(format!("{what} {}", if own { "Scribe uses its own copy." } else { without }))
 }
 
 pub fn human_bytes(bytes: u64) -> String {
@@ -518,6 +524,48 @@ mod tests {
         std::fs::create_dir_all(root.join("ComfyUI/whisper/whisper-small")).unwrap();
         std::fs::write(root.join("ComfyUI/whisper/whisper-small/WHISPER"), b"").unwrap();
         assert!(shared_trouble(&store, "whisper-small").is_some_and(|why| why.contains("damaged")));
+    }
+
+    #[test]
+    fn trouble_mentions_an_own_copy_only_where_there_is_one() {
+        let root = scratch("trouble");
+        let store = folders(&root, true);
+        let graphs = |dir: &Path, encoder: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            for (name, bytes) in [(ENCODER, encoder), (DECODER, CATALOG[2].decoder_bytes)] {
+                File::create(dir.join(name)).unwrap().set_len(bytes).unwrap();
+            }
+            std::fs::write(dir.join("WHISPER"), b"").unwrap();
+        };
+        let shared = root.join("ComfyUI/whisper/whisper-base");
+        graphs(&shared, CATALOG[2].encoder_bytes);
+        assert_eq!(shared_trouble(&store, "whisper-base"), None);
+        PackInfo { target: Some("other-chip".into()), ..CATALOG[2].info() }.write(&shared).unwrap();
+        assert!(shared_trouble(&store, "whisper-base").unwrap().ends_with("another phone or a newer app. Scribe needs its own download."));
+        std::fs::remove_file(shared.join("pack.json")).unwrap();
+        graphs(&shared, 3);
+        assert!(shared_trouble(&store, "whisper-base").unwrap().ends_with("different version. Scribe needs its own download."));
+        graphs(&root.join("private/whisper-base"), CATALOG[2].encoder_bytes);
+        assert!(shared_trouble(&store, "whisper-base").unwrap().ends_with("Scribe uses its own copy."));
+        assert_eq!(installed(&store), [("whisper-base".to_string(), Place::Private)]);
+    }
+
+    #[test]
+    fn a_download_beaten_by_a_copy_scribe_cannot_load_is_kept_for_its_own_folder() {
+        let root = scratch("beaten");
+        let store = folders(&root, true);
+        let zip = root.join("release.zip");
+        release_zip(&zip, b"encoder", b"decoder-bin");
+        let shared = root.join("ComfyUI/whisper/whisper-test");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join(ENCODER), b"encoder").unwrap();
+        std::fs::write(shared.join(DECODER), b"decoder-bin").unwrap();
+        std::fs::write(shared.join("WHISPER"), b"").unwrap();
+        PackInfo { target: Some("other-chip".into()), ..tiny().info() }.write(&shared).unwrap();
+        let error = unpack(&zip, &store, Place::Shared, &tiny(), &Progress::default()).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(zip.exists());
+        assert_eq!(store.target("whisper-test", &RUNTIME), Place::Private);
     }
 
     #[test]

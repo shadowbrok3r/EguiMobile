@@ -176,12 +176,12 @@ fn a_move_waits_for_a_recording_and_for_the_model_to_be_let_go() {
     let before = files(&root.join("whisper"));
 
     let open = engine.open_pack(NAME).unwrap();
-    assert!(engine.remove_pack(NAME).unwrap_err().starts_with("Unload the model"));
+    assert!(engine.remove_pack(NAME, Place::Private).unwrap_err().starts_with("Unload the model"));
     engine.share_models();
     wait_for(&engine, "the wait for the model", |s| s.sharing.as_ref().is_some_and(|s| s.waiting == Some("Waiting until the model is not in use.")));
     assert_eq!(files(&root.join("whisper")).get(&private(&root).join(ENCODER)), before.get(&private(&root).join(ENCODER)));
     assert!(!shared(&root).exists());
-    assert!(engine.remove_pack(NAME).is_err());
+    assert!(engine.remove_pack(NAME, Place::Private).is_err());
 
     // A recording that starts half way through holds it up too.
     drop(open);
@@ -206,6 +206,7 @@ fn a_cancel_or_a_full_folder_leaves_the_pack_where_it_was() {
     let root = root("stopped");
     pack(&private(&root), 1);
     let engine = start(&root, true, ShareModels::Unasked);
+    engine.update_settings(|s| s.share_models = ShareModels::Accepted);
     engine.move_test.cross.store(true, Ordering::Relaxed);
     engine.move_test.full.store(true, Ordering::Relaxed);
     engine.share_models();
@@ -221,6 +222,63 @@ fn a_cancel_or_a_full_folder_leaves_the_pack_where_it_was() {
     assert!(outcome(&engine).unwrap_err().starts_with("Cancelled."));
     assert_eq!(usable(&engine), [(NAME.to_string(), Place::Private)]);
     assert!(files(&root.join("ComfyUI")).is_empty());
+
+    // Cancelled means it: the next start does not move it either.
+    assert_eq!(engine.settings().share_models, ShareModels::Declined);
+    let saved = Settings::load(&root.join("settings.json"));
+    let again = start(&root, true, saved.share_models);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(again.status().sharing.is_none());
+    assert_eq!(usable(&again), [(NAME.to_string(), Place::Private)]);
+}
+
+/// A catalog model's two graphs in their right sizes, taking no space, and the marker.
+fn base(dir: &Path, encoder: u64) {
+    let spec = models::spec("whisper-base").unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, bytes) in [(ENCODER, encoder), (DECODER, spec.decoder_bytes)] {
+        std::fs::File::create(dir.join(name)).unwrap().set_len(bytes).unwrap();
+    }
+    std::fs::write(dir.join(MARKER), b"").unwrap();
+}
+
+#[test]
+fn a_shared_copy_for_another_app_never_costs_scribe_its_own() {
+    let root = root("unfit");
+    let spec = models::spec("whisper-base").unwrap();
+    let (own, other) = (root.join("whisper/whisper-base"), root.join("ComfyUI/whisper/whisper-base"));
+    base(&own, spec.encoder_bytes);
+    base(&other, spec.encoder_bytes);
+    PackInfo { target: Some("another-chip".into()), ..spec.info() }.write(&other).unwrap();
+    let engine = start(&root, true, ShareModels::Accepted);
+    assert!(outcome(&engine).unwrap_err().contains("made for another phone or a newer app"));
+    assert_eq!(usable(&engine), [("whisper-base".to_string(), Place::Private)]);
+    assert_eq!(engine.settings().share_models, ShareModels::Declined);
+
+    // Accepted again, as after "Try again" in a process that was then closed.
+    let second = start(&root, true, ShareModels::Accepted);
+    assert!(outcome(&second).is_err());
+    assert_eq!(usable(&second), [("whisper-base".to_string(), Place::Private)]);
+    assert!(own.join(MARKER).exists() && other.join(MARKER).exists());
+}
+
+#[test]
+fn a_shared_copy_of_the_wrong_size_does_not_hide_scribes_own() {
+    let root = root("wrong-size");
+    let spec = models::spec("whisper-base").unwrap();
+    base(&root.join("whisper/whisper-base"), spec.encoder_bytes);
+    base(&root.join("ComfyUI/whisper/whisper-base"), 3);
+    let engine = start(&root, false, ShareModels::Accepted);
+    assert!(engine.pack_view().trouble.is_empty());
+    engine.set_all_files(true);
+    assert!(outcome(&engine).unwrap_err().contains("already holds a different Base"));
+    let view = engine.pack_view();
+    assert_eq!(view.usable, [("whisper-base".to_string(), Place::Private)]);
+    assert!(view.shared.is_empty() && view.trouble.len() == 1);
+    assert!(engine.open_pack("whisper-base").unwrap().pack.dir().starts_with(root.join("whisper")));
+    engine.remove_pack("whisper-base", Place::Shared).unwrap();
+    assert_eq!(engine.pack_view().usable, [("whisper-base".to_string(), Place::Private)]);
+    assert!(engine.pack_view().trouble.is_empty());
 }
 
 #[test]
@@ -246,9 +304,10 @@ fn a_shared_pack_is_used_instead_of_copied_and_a_broken_one_is_replaced() {
     pack(&shared(&root), 1);
     let engine = start(&root, true, ShareModels::Unasked);
     engine.move_test.cross.store(true, Ordering::Relaxed);
-    assert_eq!(usable(&engine), [(NAME.to_string(), Place::Shared)]);
+    assert_eq!(usable(&engine), [(NAME.to_string(), Place::Private)]);
     engine.share_models();
     outcome(&engine).unwrap();
+    assert_eq!(usable(&engine), [(NAME.to_string(), Place::Shared)]);
     assert!(!private(&root).exists());
     assert!(engine.log.lines().iter().any(|line| line.contains("AlreadyShared")));
 
@@ -268,18 +327,21 @@ fn a_shared_pack_is_used_instead_of_copied_and_a_broken_one_is_replaced() {
     assert!(outcome(&engine).unwrap_err().contains("already holds a different custom-pack"));
     assert!(private(&root).join(MARKER).exists());
     assert_eq!(engine.settings().share_models, ShareModels::Declined);
+    assert_eq!(usable(&engine), [(NAME.to_string(), Place::Private)]);
 }
 
 #[test]
-fn removing_a_model_takes_both_copies() {
+fn removing_a_model_takes_the_copy_asked_for() {
     let root = root("remove");
     pack(&private(&root), 1);
     pack(&shared(&root), 1);
     pack(&root.join("ComfyUI/whisper/other-pack"), 2);
     let engine = start(&root, true, ShareModels::Unasked);
     std::thread::sleep(Duration::from_millis(100));
-    engine.remove_pack(NAME).unwrap();
-    assert!(!private(&root).exists() && !shared(&root).exists());
+    engine.remove_pack(NAME, Place::Private).unwrap();
+    assert!(!private(&root).exists() && shared(&root).exists());
+    assert_eq!(engine.remove_pack(NAME, Place::Private).unwrap_err(), "That model is not installed.");
+    engine.remove_pack(NAME, Place::Shared).unwrap();
+    assert!(!shared(&root).exists());
     assert_eq!(usable(&engine), [("other-pack".to_string(), Place::Shared)]);
-    assert_eq!(engine.remove_pack(NAME).unwrap_err(), "That model is not installed.");
 }

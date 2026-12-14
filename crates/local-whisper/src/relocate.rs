@@ -1,7 +1,7 @@
 //! Moves a pack from an app's own folder to the shared one, keeping one whole copy at every step.
 
 use crate::pack::MARKER;
-use crate::store::{free_bytes, inspect, remove_tree, seal, Landed, PackInfo, Place, State, Store, DESCRIPTOR};
+use crate::store::{free_bytes, inspect, remove_tree, seal, Landed, PackInfo, Place, Runtime, State, Store, Unusable, DESCRIPTOR};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,10 @@ pub enum MoveError {
     Damaged(String),
     #[error("the shared folder holds a different model under this name")]
     Different,
+    #[error("the shared folder holds a copy made for another phone or a newer app")]
+    Unfit,
+    #[error("the installed copy is made for another phone or a newer app")]
+    Unsupported,
     #[error("not enough space")]
     NoSpace { needed: u64, free: u64 },
     #[error("{0}")]
@@ -63,6 +67,8 @@ impl<T> Held for T {}
 /// A move and what it needs from the app around it.
 pub struct Mover<'a> {
     pub store: &'a Store,
+    /// What the app can load; its own copy goes only if it can load the shared one.
+    pub runtime: &'a Runtime,
     /// Called at every step with bytes done and expected; may block, and `Interrupted` cancels.
     pub at: &'a mut dyn FnMut(Step, u64, u64) -> io::Result<()>,
     /// Called before the given pack directory is renamed; nothing may open it while held.
@@ -72,12 +78,12 @@ pub struct Mover<'a> {
 }
 
 impl<'a> Mover<'a> {
-    pub fn new(store: &'a Store, at: &'a mut dyn FnMut(Step, u64, u64) -> io::Result<()>, lock: &'a dyn Fn(&Path) -> io::Result<Box<dyn Held + 'a>>) -> Self {
-        Self { store, at, lock, rename: |from, to| std::fs::rename(from, to), free: free_bytes }
+    pub fn new(store: &'a Store, runtime: &'a Runtime, at: &'a mut dyn FnMut(Step, u64, u64) -> io::Result<()>, lock: &'a dyn Fn(&Path) -> io::Result<Box<dyn Held + 'a>>) -> Self {
+        Self { store, runtime, at, lock, rename: |from, to| std::fs::rename(from, to), free: free_bytes }
     }
 
-    /// Move private pack `name`; `known` describes it if it has no descriptor.
-    pub fn run(&mut self, name: &str, known: Option<PackInfo>) -> Result<Moved, MoveError> {
+    /// Move private pack `name`.
+    pub fn run(&mut self, name: &str) -> Result<Moved, MoveError> {
         let private = self.store.dir(Place::Private, name).ok_or(MoveError::Missing)?;
         let shared = self.store.dir(Place::Shared, name).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "the shared folder is not available"))?;
         match inspect(&private) {
@@ -86,12 +92,16 @@ impl<'a> Mover<'a> {
             State::Absent | State::Unfinished => return Err(MoveError::Missing),
         }
         let described = PackInfo::read(&private)?;
-        let info = match described.clone().or(known) {
+        let known = self.store.known(name);
+        let info = match described.clone().or_else(|| known.clone()) {
             Some(info) => info,
             None => PackInfo::measured(&private, name)?,
         };
-        if let Some(why) = info.mismatch(&private) {
+        if let Some(why) = info.mismatch(&private).or_else(|| known?.mismatch(&private)) {
             return Err(MoveError::Damaged(why));
+        }
+        if !info.runs_on(self.runtime) {
+            return Err(MoveError::Unsupported);
         }
         if let Some(root) = shared.parent() {
             std::fs::create_dir_all(root)?;
@@ -103,7 +113,7 @@ impl<'a> Mover<'a> {
         if described.is_none() {
             info.write(&private)?;
         }
-        if self.renamed(name, &private, &shared)? {
+        if self.renamed(&private, &shared)? {
             return Ok(Moved::Renamed);
         }
         match self.copied(name, &private, &info) {
@@ -116,19 +126,17 @@ impl<'a> Mover<'a> {
                 return Err(e);
             }
         }
-        self.delete_private(name, &private, &shared)?;
+        self.delete_private(name, &private, &shared, &info)?;
         Ok(Moved::Copied)
     }
 
     /// Try to move the directory as it is; false where the filesystem will not.
-    fn renamed(&mut self, name: &str, private: &Path, shared: &Path) -> Result<bool, MoveError> {
+    fn renamed(&mut self, private: &Path, shared: &Path) -> Result<bool, MoveError> {
         (self.at)(Step::Renaming, 0, 0)?;
         let _held = (self.lock)(private)?;
-        if inspect(shared) == State::Complete {
+        // Whatever is there stays until a checked copy can take its place.
+        if inspect(shared) != State::Absent {
             return Ok(false);
-        }
-        if let Some(old) = self.store.set_aside(Place::Shared, name)? {
-            let _ = remove_tree(&old);
         }
         Ok((self.rename)(private, shared).is_ok())
     }
@@ -210,6 +218,7 @@ impl<'a> Mover<'a> {
 
     /// The shared folder has this pack: compare the graphs and drop the private copy.
     fn drop_duplicate(&mut self, name: &str, private: &Path, shared: &Path, info: &PackInfo) -> Result<Moved, MoveError> {
+        self.loadable(name)?;
         if info.mismatch(shared).is_some() {
             return Err(MoveError::Different);
         }
@@ -217,20 +226,32 @@ impl<'a> Mover<'a> {
         if !self.same(private, shared, &files, info.size_bytes())? {
             return Err(MoveError::Different);
         }
-        self.delete_private(name, private, shared)?;
+        self.delete_private(name, private, shared, info)?;
         Ok(Moved::AlreadyShared)
     }
 
-    fn delete_private(&mut self, name: &str, private: &Path, shared: &Path) -> Result<(), MoveError> {
+    /// Whether the app could load the shared copy.
+    fn loadable(&self, name: &str) -> Result<(), MoveError> {
+        match self.store.check(Place::Shared, name, self.runtime) {
+            Ok(_) => Ok(()),
+            Err(Unusable::Unfit) => Err(MoveError::Unfit),
+            Err(Unusable::Unexpected(_)) => Err(MoveError::Different),
+            Err(_) => Err(MoveError::Io(io::Error::new(io::ErrorKind::NotFound, "the shared copy is gone"))),
+        }
+    }
+
+    fn delete_private(&mut self, name: &str, private: &Path, shared: &Path, info: &PackInfo) -> Result<(), MoveError> {
         (self.at)(Step::Landed, 0, 0)?;
         let aside = {
             let _held = (self.lock)(private)?;
-            if inspect(shared) != State::Complete {
-                return Err(MoveError::Io(io::Error::new(io::ErrorKind::NotFound, "the shared copy is gone")));
+            self.loadable(name)?;
+            if info.mismatch(shared).is_some() {
+                return Err(MoveError::Different);
             }
             self.store.set_aside(Place::Private, name)?
         };
-        (self.at)(Step::Deleting, 0, 0)?;
+        // Too late to cancel: the pack is gone from the private folder.
+        let _ = (self.at)(Step::Deleting, 0, 0);
         if let Some(aside) = aside {
             remove_tree(&aside)?;
         }
@@ -280,11 +301,11 @@ mod tests {
     }
 
     fn run(store: &Store, rename: bool, at: &mut dyn FnMut(Step, u64, u64) -> io::Result<()>) -> Result<Moved, MoveError> {
-        let mut mover = Mover::new(store, at, &unlocked);
+        let mut mover = Mover::new(store, &RUNTIME, at, &unlocked);
         if !rename {
             mover.rename = crossing;
         }
-        mover.run("a", None)
+        mover.run("a")
     }
 
     fn private(store: &Store) -> PathBuf {
@@ -338,10 +359,10 @@ mod tests {
         let store = store(&root);
         pack(&private(&store), 7, false);
         let mut at = |_: Step, _: u64, _: u64| Ok(());
-        let mut mover = Mover::new(&store, &mut at, &unlocked);
+        let mut mover = Mover::new(&store, &RUNTIME, &mut at, &unlocked);
         mover.rename = crossing;
         mover.free = |_| Some(5_000_000);
-        assert!(matches!(mover.run("a", None), Err(MoveError::NoSpace { needed, free: 5_000_000 }) if needed == 4_500_000 + SPARE));
+        assert!(matches!(mover.run("a"), Err(MoveError::NoSpace { needed, free: 5_000_000 }) if needed == 4_500_000 + SPARE));
         assert_eq!(inspect(&private(&store)), State::Complete);
         assert_eq!(std::fs::read_dir(store.root(Place::Shared).unwrap()).unwrap().count(), 0);
     }
@@ -391,13 +412,86 @@ mod tests {
     }
 
     #[test]
+    fn the_same_bytes_described_for_another_app_do_not_cost_the_private_copy() {
+        let root = scratch("unfit");
+        let store = store(&root);
+        let unfit = |target: &str, compiler: &str| PackInfo { target: Some(target.into()), qnn_compiler: Some(compiler.into()), ..PackInfo::new("a", 3_000_000, 1_500_000) };
+        pack(&private(&store), 7, false);
+        pack(&shared(&store), 7, true);
+        for info in [unfit("other-chip", "2.45.0"), unfit("test-chip", "2.50.1")] {
+            info.write(&shared(&store)).unwrap();
+            // A second start finds the same.
+            for _ in 0..2 {
+                store.tidy();
+                assert!(matches!(run(&store, true, &mut |_, _, _| Ok(())), Err(MoveError::Unfit)));
+                assert_eq!(store.choose("a", &[], &RUNTIME).unwrap().place, Place::Private);
+                assert_eq!(PackInfo::read(&shared(&store)).unwrap().as_ref(), Some(&info));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_pack_that_stops_fitting_before_the_delete_keeps_the_private_copy() {
+        let root = scratch("swapped");
+        let store = store(&root);
+        pack(&private(&store), 7, false);
+        pack(&shared(&store), 7, true);
+        let result = run(&store, true, &mut |step, _, _| {
+            if step == Step::Landed {
+                PackInfo { target: Some("other-chip".into()), ..PackInfo::new("a", 3_000_000, 1_500_000) }.write(&shared(&store)).unwrap();
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(MoveError::Unfit)));
+        assert_eq!(inspect(&private(&store)), State::Complete);
+    }
+
+    #[test]
+    fn a_private_pack_this_app_cannot_load_is_not_moved() {
+        let root = scratch("unsupported");
+        let store = store(&root);
+        pack(&private(&store), 7, false);
+        PackInfo { target: Some("other-chip".into()), ..PackInfo::new("a", 3_000_000, 1_500_000) }.write(&private(&store)).unwrap();
+        assert!(matches!(run(&store, true, &mut |_, _, _| Ok(())), Err(MoveError::Unsupported)));
+        assert_eq!(inspect(&private(&store)), State::Complete);
+        assert!(!shared(&store).exists());
+    }
+
+    #[test]
+    fn an_unmarked_shared_folder_stays_until_a_checked_copy_replaces_it() {
+        let root = scratch("unmarked");
+        let store = store(&root);
+        pack(&private(&store), 7, false);
+        std::fs::create_dir_all(shared(&store)).unwrap();
+        std::fs::write(shared(&store).join(ENCODER), b"being copied").unwrap();
+        let mut at = |_: Step, _: u64, _: u64| Ok(());
+        let mut mover = Mover::new(&store, &RUNTIME, &mut at, &unlocked);
+        mover.free = |_| Some(0);
+        assert!(matches!(mover.run("a"), Err(MoveError::NoSpace { .. })));
+        assert_eq!(std::fs::read(shared(&store).join(ENCODER)).unwrap(), b"being copied");
+        assert!(matches!(run(&store, true, &mut |step, _, _| if step == Step::Landing { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }), Err(MoveError::Cancelled)));
+        assert_eq!(std::fs::read(shared(&store).join(ENCODER)).unwrap(), b"being copied");
+        assert_eq!(run(&store, true, &mut |_, _, _| Ok(())).unwrap(), Moved::Copied);
+        settled(&store, 7);
+    }
+
+    #[test]
+    fn a_cancel_after_the_private_pack_is_gone_still_finishes() {
+        let root = scratch("late");
+        let store = store(&root);
+        pack(&private(&store), 7, false);
+        assert_eq!(run(&store, false, &mut |step, _, _| if step == Step::Deleting { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }).unwrap(), Moved::Copied);
+        settled(&store, 7);
+    }
+
+    #[test]
     fn a_damaged_private_pack_is_not_passed_on() {
         let root = scratch("damaged");
         let store = store(&root);
         pack(&private(&store), 7, false);
         let mut at = |_: Step, _: u64, _: u64| Ok(());
-        let known = PackInfo::new("a", 3_000_001, 1_500_000);
-        assert!(matches!(Mover::new(&store, &mut at, &unlocked).run("a", Some(known)), Err(MoveError::Damaged(_))));
+        let expecting = store.clone().expecting(|name| Some(PackInfo::new(name, 3_000_001, 1_500_000)));
+        assert!(matches!(Mover::new(&expecting, &RUNTIME, &mut at, &unlocked).run("a"), Err(MoveError::Damaged(_))));
         std::fs::remove_file(private(&store).join(MARKER)).unwrap();
         assert!(matches!(run(&store, true, &mut |_, _, _| Ok(())), Err(MoveError::Missing)));
         assert!(!shared(&store).exists());
@@ -489,7 +583,7 @@ mod tests {
             assert_eq!(dir, private(&store));
             Err(io::ErrorKind::Interrupted.into())
         };
-        assert!(matches!(Mover::new(&store, &mut at, &refuse).run("a", None), Err(MoveError::Cancelled)));
+        assert!(matches!(Mover::new(&store, &RUNTIME, &mut at, &refuse).run("a"), Err(MoveError::Cancelled)));
         assert_eq!(inspect(&private(&store)), State::Complete);
         assert!(!shared(&store).exists());
     }

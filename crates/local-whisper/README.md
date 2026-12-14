@@ -25,13 +25,16 @@ files access can read:
 ### Rules
 
 1. **Reading.** A pack is a directory without a leading dot that holds the marker, both graphs,
-   and exactly the sizes its descriptor lists. Anything else is not a pack.
+   and exactly the sizes its descriptor lists. Anything else is not a pack. Read at most 64 KB of
+   `pack.json` and 32 listed files. For a model the app knows by name, compare the graphs with the
+   known sizes too (`Store::expecting`). While the app still has its own copy, that one is loaded.
 2. **Writing.** Put a pack together under a hidden name of your own,
    `.<pack>.<app>.partial`, on the same filesystem. Sync the files, write `pack.json`, write
    `WHISPER` last, then rename the directory to its name. No reader ever sees half a pack.
 3. **Never change a file of a pack in place.** Another app may have it mapped, and a file cut
    short under a mapping kills that app. Replace the whole directory.
-4. **A complete pack that is there already stays.** Use it instead of writing your own.
+4. **A complete pack that is there already stays.** Use it instead of writing your own. If your app
+   cannot load it, keep your copy in your own folder.
 5. **Deleting.** Rename the pack to `.<pack>.<app>.old` first, then delete that. Apps that have it
    open keep working until they close it. Say to the user that other apps may use it.
 6. **Leftovers.** Clean up only hidden names with your own app in them.
@@ -55,7 +58,7 @@ The folder is open to every app with that access, so a pack is only as trustwort
 
 `files` has the size of each graph in bytes. `target` is the chip they were compiled for, by its
 AI Hub name, and `qnn_compiler` the QNN version that compiled them: a runtime loads graphs made by
-its own version or an older one. `target`, `qnn_compiler` and `source` are left out where they are
+its own version or an older one. A `target` with underscores counts as the same chip. `target`, `qnn_compiler` and `source` are left out where they are
 not known. Readers skip fields they do not know. A pack without `pack.json` (pushed over adb, or
 installed by Scribe before 0.3.0) counts as complete if both graphs hold something, and as fitting.
 
@@ -67,8 +70,9 @@ use local_whisper::{shared_whisper_dir, Runtime, Store};
 // What this app's bundled QNN libraries can load.
 const RUNTIME: Runtime = Runtime { target: "qualcomm-snapdragon-8-elite-gen5-for-galaxy", qnn: (2, 48) };
 
+// `known_sizes` gives the PackInfo of a model the app knows by name, or None.
 // `allowed` is what Environment.isExternalStorageManager() said.
-let store = Store::new(allowed.then(shared_whisper_dir), private_folder, "jarvis");
+let store = Store::new(allowed.then(shared_whisper_dir), private_folder, "jarvis").expecting(known_sizes);
 store.tidy();
 if let Some(found) = store.choose("whisper-large-v3-turbo", &["whisper-small"], &RUNTIME) {
     // found.pack goes to QnnEngine::load; found.place says which folder it is in.
@@ -83,12 +87,14 @@ To install a pack: `Store::target`, `Store::stage`, `store::seal`, `Store::land`
 
 `Mover` (`src/relocate.rs`) takes a pack from an app's own folder to the shared one:
 
-1. Check the private pack against its descriptor, or the one the app passes in.
-2. If a complete shared pack of that name exists, compare the two byte by byte. The same: delete
-   the private copy. Different: change nothing and say so.
-3. Try a rename. Android keeps `Android/data` on another mount, so this usually fails.
+1. Check the private pack against its descriptor and the sizes the app knows, and that the app can
+   load it.
+2. If a complete shared pack of that name exists, compare the two byte by byte. The same, and one
+   this app can load: delete the private copy. Otherwise change nothing and say so.
+3. If nothing is there, try a rename. Android keeps `Android/data` on another mount, so this usually fails.
 4. Otherwise check the free space (the pack and 64 MB), copy under the hidden name, sync, read
-   the copy back against the original, seal it and rename it into place.
+   the copy back against the original, seal it and rename it into place. An unfinished or broken
+   folder of that name stays until then.
 5. Only then rename the private copy away and delete it.
 
 Killed at any step, one whole pack is left; `Store::tidy` clears the rest and the move starts over.

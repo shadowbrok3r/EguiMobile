@@ -64,11 +64,13 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
                 });
             });
             weak(ui, format!("{} {} on the phone.", spec.blurb, human_bytes(spec.installed_bytes())));
-            if let Some((_, place)) = app.view.usable.iter().find(|(name, _)| name == spec.name) {
-                weak(ui, place_label(*place));
+            let place = app.view.usable.iter().find(|(name, _)| name == spec.name).map(|(_, place)| *place);
+            if let Some(place) = place {
+                weak(ui, place_label(place));
             }
-            if let Some((_, why)) = app.view.trouble.iter().find(|(name, _)| name == spec.name) {
-                wrapped(ui, RichText::new(*why).size(13.0).color(role(ui, Role::Warning)));
+            let trouble = app.view.trouble.iter().find(|(name, _)| name == spec.name).map(|(_, why)| why.clone());
+            if let Some(why) = &trouble {
+                wrapped(ui, RichText::new(why).size(13.0).color(role(ui, Role::Warning)));
             }
 
             if let Some(active) = install.as_ref().filter(|i| i.name == spec.name) {
@@ -106,13 +108,13 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
             }
 
             ui.horizontal_wrapped(|ui| {
-                if installed {
+                if let Some(place) = place {
                     if !chosen && action(ui, svg::CHECK, "Use this model").clicked() {
                         host.haptic(Haptic::Selection);
                         engine.update_settings(|s| s.model = spec.name.to_string());
                     }
                     if role_action(ui, Role::Danger, svg::TRASH, "Remove").clicked() {
-                        app.confirm = Some(Confirm::RemovePack(spec.name.to_string()));
+                        app.confirm = Some(Confirm::RemovePack(spec.name.to_string(), place));
                     }
                 } else {
                     ui.add_enabled_ui(installing.is_none() && !moving, |ui| {
@@ -123,6 +125,9 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
                         }
                     });
                 }
+                if trouble.is_some() && !moving && role_action(ui, Role::Danger, svg::TRASH, "Remove shared copy").clicked() {
+                    app.confirm = Some(Confirm::RemovePack(spec.name.to_string(), Place::Shared));
+                }
             });
         });
         ui.add_space(2.0);
@@ -132,15 +137,14 @@ fn model(app: &mut ScribeApp, ui: &mut Ui, host: &Host) {
     for name in app.packs.clone().iter().filter(|name| models::spec(name).is_none()) {
         card(ui, |ui| {
             detail_row(ui, name, if app.settings.model == *name { "In use" } else { "Installed" });
-            if let Some((_, place)) = app.view.usable.iter().find(|(pack, _)| pack == name) {
-                weak(ui, place_label(*place));
-            }
+            let place = app.view.usable.iter().find(|(pack, _)| pack == name).map_or(Place::Private, |(_, place)| *place);
+            weak(ui, place_label(place));
             ui.horizontal_wrapped(|ui| {
                 if app.settings.model != *name && action(ui, svg::CHECK, "Use this model").clicked() {
                     engine.update_settings(|s| s.model = name.clone());
                 }
                 if role_action(ui, Role::Danger, svg::TRASH, "Remove").clicked() {
-                    app.confirm = Some(Confirm::RemovePack(name.clone()));
+                    app.confirm = Some(Confirm::RemovePack(name.clone(), place));
                 }
             });
         });

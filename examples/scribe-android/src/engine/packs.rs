@@ -21,8 +21,10 @@ pub struct PackView {
     pub usable: Vec<(String, Place)>,
     /// Packs in the private folder, with their sizes.
     pub private: Vec<(String, u64)>,
+    /// Packs in the shared folder that can be loaded.
+    pub shared: Vec<String>,
     /// Catalog models whose shared copy cannot be used, and why.
-    pub trouble: Vec<(String, &'static str)>,
+    pub trouble: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -123,8 +125,9 @@ impl Engine {
         let store = self.store();
         let usable: Vec<(String, Place)> = store.usable(&RUNTIME).iter().map(|found| (found.name(), found.place)).collect();
         let private = store.at(Place::Private).iter().map(|found| (found.name(), found.pack.size_bytes())).collect();
+        let shared = store.usable_at(Place::Shared, &RUNTIME).iter().map(Found::name).collect();
         let trouble = CATALOG.iter().filter_map(|spec| Some((spec.name.to_string(), models::shared_trouble(&store, spec.name)?))).collect();
-        PackView { usable, private, trouble }
+        PackView { usable, private, shared, trouble }
     }
 
     /// Clear up after an earlier process, and go on with a move it did not finish.
@@ -232,25 +235,22 @@ impl Engine {
         }
     }
 
-    /// Delete a model from both folders.
-    pub fn remove_pack(&self, name: &str) -> Result<(), String> {
+    /// Delete a model from one folder.
+    pub fn remove_pack(&self, name: &str, place: Place) -> Result<(), String> {
         let Ok(_turn) = self.pack_work.try_lock() else {
             return Err("Wait until the models are in place, then remove it.".into());
         };
         let open = unpoisoned(&self.open_pack);
-        let loaded = matches!(&self.lock().model, ModelStatus::Ready(loaded) if loaded.name == name);
-        if loaded || open.as_ref().is_some_and(|dir| dir.file_name().is_some_and(|open| open == name)) {
+        let store = self.store();
+        if open.is_some() && *open == store.dir(place, name) {
             return Err("Unload the model before removing it.".into());
         }
-        let store = self.store();
-        let places: Vec<Place> = [Place::Shared, Place::Private].into_iter().filter(|place| store.at(*place).iter().any(|found| found.name() == name)).collect();
-        if places.is_empty() {
+        if matches!(store.state(place, name), State::Absent | State::Unfinished) {
             return Err("That model is not installed.".into());
         }
-        for place in places {
-            store.remove(place, name).map_err(|e| format!("Could not remove {name}: {e}"))?;
-        }
+        store.remove(place, name).map_err(|e| format!("Could not remove {name}: {e}"))?;
         drop(open);
+        self.lock().reselect = true;
         self.repaint();
         Ok(())
     }
@@ -289,9 +289,17 @@ impl Engine {
         });
     }
 
+    /// Stop the move, and do not start it again by itself.
     pub fn cancel_sharing(&self) {
-        if let Some(sharing) = self.lock().sharing.as_ref() {
-            sharing.progress.cancel.store(true, Ordering::Relaxed);
+        let running = match self.lock().sharing.as_ref() {
+            Some(sharing) if sharing.result.is_none() => {
+                sharing.progress.cancel.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        };
+        if running {
+            self.update_settings(|s| s.share_models = ShareModels::Declined);
         }
     }
 
@@ -322,8 +330,8 @@ impl Engine {
                     moved.push(label(&name).to_string());
                 }
                 Err(e) => {
-                    if matches!(e, MoveError::Different) {
-                        // Not compared again at every start; the button in Settings still works.
+                    if matches!(e, MoveError::Different | MoveError::Unfit | MoveError::Unsupported) {
+                        // Not tried again at every start; the button in Settings still works.
                         self.update_settings(|s| s.share_models = ShareModels::Declined);
                     }
                     kept.push(why_kept(&store, &name, &e));
@@ -355,7 +363,7 @@ impl Engine {
             self.wait_to_move(&private, progress).map(drop)
         };
         let lock = |_: &Path| -> io::Result<Box<dyn Held + '_>> { Ok(Box::new(self.wait_to_move(&private, progress)?)) };
-        let mut mover = Mover::new(store, &mut at, &lock);
+        let mut mover = Mover::new(store, &RUNTIME, &mut at, &lock);
         #[cfg(test)]
         {
             if self.move_test.cross.load(Ordering::Relaxed) {
@@ -365,7 +373,7 @@ impl Engine {
                 mover.free = |_| Some(0);
             }
         }
-        mover.run(name, models::spec(name).map(ModelSpec::info))
+        mover.run(name)
     }
 
     /// Wait for recordings and for the NPU to close `dir`; the guard keeps packs from opening.
@@ -411,6 +419,8 @@ fn why_kept(store: &Store, name: &str, error: &MoveError) -> String {
         MoveError::Cancelled => format!("Cancelled. {label} stays in Scribe's own folder."),
         MoveError::NoSpace { needed, free } => format!("Not enough space to move {label}: {} needed, {} free. It stays in Scribe's own folder.", human_bytes(*needed), human_bytes(*free)),
         MoveError::Different => format!("The shared folder already holds a different {label}. Nothing was replaced, and Scribe kept its own copy."),
+        MoveError::Unfit => format!("The shared folder holds a {label} made for another phone or a newer app. Nothing was replaced, and Scribe kept its own copy."),
+        MoveError::Unsupported => format!("Scribe's own copy of {label} is made for another phone or a newer app, and was not moved."),
         MoveError::Damaged(why) => format!("{label} is damaged and was not moved ({why}). Remove it and download it again."),
         _ if store.state(Place::Private, name) != State::Complete && store.state(Place::Shared, name) == State::Complete => format!("{label} is in the shared folder, but Scribe's own copy could not be deleted: {error}."),
         _ => format!("{label} could not be moved: {error}. It stays in Scribe's own folder."),
