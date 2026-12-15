@@ -3,7 +3,7 @@ name = "appstore_android"
 # Android versionCode is derived from this: (1<<24)|(major<<16)|(minor<<8)|patch.
 # BUMP IT before every release build — the phone only offers an update whose code is strictly
 # greater than the installed one, so shipping twice at the same version is a silent no-op.
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -36,6 +36,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Verify a downloaded APK against the checksum the store recorded when it was published.
 sha2 = { version = "0.10", default-features = false }
+# Decode the store's zstd copies and deltas (static libzstd through cc).
+zstd = { version = "0.13", default-features = false }
+# Map the installed APK a delta patches, so it stays page cache instead of heap.
+memmap2 = "0.9"
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }

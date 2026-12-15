@@ -1,15 +1,14 @@
 //! The store UI. Android-only: it drives PackageInstaller through `HostExt`.
 
+use crate::transfer::{self, Progress, Transfer, describe};
 use crate::{frost, icons, job::Job, theme};
 
 use egui_mobile::egui;
 use egui_mobile::{CreateContext, EguiApp, Host, HostExt, app};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const OWN_PACKAGE: &str = "com.kingsofalchemy.appstore";
@@ -47,6 +46,9 @@ struct AppEntry {
     has_icon: bool,
     #[serde(default)]
     public: bool,
+    /// The store's zstd copy and deltas of `latest`.
+    #[serde(default)]
+    transfer: Option<Transfer>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -196,64 +198,6 @@ async fn fetch_apps(client: &reqwest::Client, base: &str) -> Result<Vec<AppEntry
     serde_json::from_value(body["apps"].clone()).map_err(|e| e.to_string())
 }
 
-/// Stream the APK to `<dest>.part`, verify sha256 + size, then rename into place.
-async fn download_apk(
-    client: &reqwest::Client,
-    base: &str,
-    slug: &str,
-    dest: &Path,
-    expect_sha256: &str,
-    got: Arc<AtomicU64>,
-) -> Result<(), String> {
-    let mut resp = client
-        .get(format!("{base}/{slug}/app.apk"))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {}", describe(&e)))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let part = dest.with_extension("apk.part");
-    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download interrupted: {}", describe(&e)))? {
-        hasher.update(&chunk);
-        std::io::Write::write_all(&mut file, &chunk).map_err(|e| e.to_string())?;
-        got.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-    }
-    drop(file);
-    let sum = hex_lower(&hasher.finalize());
-    if !expect_sha256.is_empty() && sum != expect_sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err("the download didn't match its checksum — try again".into());
-    }
-    std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// reqwest's top-level message is only "error sending request for url (…)"; the
-/// actual failure — DNS, TLS, refused connection — is in the source chain, so
-/// report the whole chain or a device log says nothing useful.
-fn describe(err: &reqwest::Error) -> String {
-    let mut out = err.to_string();
-    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(err);
-    while let Some(e) = src {
-        out.push_str(&format!(" <- {e}"));
-        src = e.source();
-    }
-    if err.is_connect() {
-        out.push_str(" [connect]");
-    }
-    if err.is_timeout() {
-        out.push_str(" [timeout]");
-    }
-    out
-}
-
 // ---- background jobs ----
 
 fn block_on<T>(f: impl std::future::Future<Output = T>) -> Result<T, String> {
@@ -311,10 +255,9 @@ struct StoreApp {
     expanded: Option<String>,
     installed: std::collections::HashMap<String, i64>,
     refresh: Job<Result<Catalog, String>>,
-    download: Job<Result<(String, PathBuf), String>>,
+    download: Job<Result<(String, PathBuf, transfer::Outcome), String>>,
     downloading: Option<String>,
-    got: Arc<AtomicU64>,
-    total: u64,
+    progress: Progress,
     // After an install is handed to PackageInstaller, re-read versionCodes for a while.
     watch_until: Option<Instant>,
     last_scan: Instant,
@@ -348,8 +291,7 @@ impl StoreApp {
             refresh: Job::idle(),
             download: Job::idle(),
             downloading: None,
-            got: Arc::new(AtomicU64::new(0)),
-            total: 0,
+            progress: Progress::default(),
             watch_until: None,
             last_scan: Instant::now(),
             status: String::new(),
@@ -517,13 +459,27 @@ impl StoreApp {
         let base = normalize_url(&self.cfg.server_url);
         let key = self.cfg.api_key.clone();
         let slug = entry.slug.clone();
-        self.got.store(0, Ordering::Relaxed);
-        self.total = meta.size;
-        let got = self.got.clone();
+        let transfer = entry.transfer.clone();
+        let installed = self
+            .installed
+            .get(&entry.package)
+            .copied()
+            .zip(host.installed_apk_path(&entry.package).map(PathBuf::from));
+        self.progress.got.store(0, Ordering::Relaxed);
+        self.progress.total.store(meta.size, Ordering::Relaxed);
+        let progress = self.progress.clone();
         let started = self.download.start(ctx, move || {
             let client = build_client(&key)?;
-            block_on(download_apk(&client, &base, &slug, &dest, &meta.sha256, got))??;
-            Ok((slug, dest))
+            let target = transfer::Target {
+                store: &base,
+                slug: &slug,
+                size: meta.size,
+                sha256: &meta.sha256,
+                transfer: transfer.as_ref(),
+                installed,
+            };
+            let outcome = block_on(transfer::download(&client, &target, &dest, &progress))??;
+            Ok((slug, dest, outcome))
         });
         if started {
             self.downloading = Some(entry.slug.clone());
@@ -581,10 +537,16 @@ impl StoreApp {
         if let Some(result) = self.download.poll() {
             self.downloading = None;
             match result {
-                Ok((slug, path)) => {
+                Ok((slug, path, outcome)) => {
+                    log::info!(
+                        "appstore: {slug} came as {} ({} bytes){}",
+                        outcome.route,
+                        outcome.wire_size,
+                        if outcome.failed.is_empty() { String::new() } else { format!(" after {:?}", outcome.failed) }
+                    );
                     self.installing = Some(slug);
                     if !self.queue_active() {
-                        self.set_status("handing to the installer…", false);
+                        self.set_status(format!("handing to the installer… ({} {})", outcome.route, fmt_size(outcome.wire_size)), false);
                     }
                     host.self_update(path.to_string_lossy());
                     let wait = if self.queue_active() { 180 } else { 60 };
@@ -808,8 +770,15 @@ impl StoreApp {
         match &entry.latest {
             Some(m) => {
                 ui.add_space(6.0);
+                let delta = self
+                    .installed
+                    .get(&entry.package)
+                    .filter(|_| self.has_update(entry))
+                    .and_then(|code| entry.transfer.as_ref()?.delta_for_code(*code))
+                    .map(|d| format!(" · {} update", fmt_size(d.size)))
+                    .unwrap_or_default();
                 ui.label(
-                    egui::RichText::new(format!("v{} · {} · {}", m.version_name, fmt_size(m.size), fmt_date(m.published_at)))
+                    egui::RichText::new(format!("v{} · {}{delta} · {}", m.version_name, fmt_size(m.size), fmt_date(m.published_at)))
                         .small(),
                 );
                 if !m.notes.is_empty() {
@@ -829,12 +798,13 @@ impl StoreApp {
         ui.add_space(10.0);
         let this_downloading = self.downloading.as_deref() == Some(entry.slug.as_str());
         if this_downloading {
-            let got = self.got.load(Ordering::Relaxed);
-            let frac = if self.total > 0 { got as f32 / self.total as f32 } else { 0.0 };
+            let got = self.progress.got.load(Ordering::Relaxed);
+            let total = self.progress.total.load(Ordering::Relaxed);
+            let frac = if total > 0 { (got as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
             ui.add(
                 egui::ProgressBar::new(frac)
                     .desired_width(ui.available_width())
-                    .text(format!("{} / {}", fmt_size(got), fmt_size(self.total))),
+                    .text(format!("{} / {}", fmt_size(got), fmt_size(total))),
             );
         } else if entry.latest.is_some() {
             // Install left, changelog right.
@@ -982,8 +952,9 @@ impl StoreApp {
         }
 
         if downloading {
-            let got = self.got.load(Ordering::Relaxed);
-            let frac = if self.total > 0 { (got as f32 / self.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            let got = self.progress.got.load(Ordering::Relaxed);
+            let total = self.progress.total.load(Ordering::Relaxed);
+            let frac = if total > 0 { (got as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
             let bar = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 12.0, rect.bottom() - 9.0),
                 egui::pos2(rect.right() - 12.0, rect.bottom() - 6.0),

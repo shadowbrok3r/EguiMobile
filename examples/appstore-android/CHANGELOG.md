@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.0 — 2026-12-15
+
+Smaller updates: compressed and delta downloads, resume
+
 ## v0.3.2 — 2026-10-21
 
 Use the shared egui-theme-kit preview gallery for theme selection. Includes searchable preset thumbnails and the central mobile picker fixes, with existing appearance and sizing preferences preserved.

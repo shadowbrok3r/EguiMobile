@@ -2192,6 +2192,45 @@ fn jni_installed_version_code(pkg: &str) -> Option<i64> {
     })
 }
 
+/// `ApplicationInfo.sourceDir` of an installed package, the path of its `base.apk`; `None` when it
+/// is not installed or not visible, or when it is split (`splitSourceDirs` non-empty), since the
+/// base alone is then not the whole app.
+fn jni_installed_apk_path(pkg: &str) -> Option<String> {
+    with_activity(|env, activity| {
+        let pm = env
+            .call_method(
+                activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )?
+            .l()?;
+        let jpkg = env.new_string(pkg)?;
+        let info = env
+            .call_method(
+                &pm,
+                "getApplicationInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+                &[(&jpkg).into(), JValue::Int(0)],
+            )?
+            .l()?;
+        let splits = env.get_field(&info, "splitSourceDirs", "[Ljava/lang/String;")?.l()?;
+        if !splits.is_null() {
+            let splits = jni::objects::JObjectArray::from(splits);
+            if env.get_array_length(&splits)? > 0 {
+                return Ok(String::new());
+            }
+        }
+        let dir = env.get_field(&info, "sourceDir", "Ljava/lang/String;")?.l()?;
+        if dir.is_null() {
+            return Ok(String::new());
+        }
+        let s: JString = dir.into();
+        Ok(env.get_string(&s)?.into())
+    })
+    .filter(|path| !path.is_empty())
+}
+
 /// Screen-orientation request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScreenOrientation {
@@ -2247,6 +2286,12 @@ pub trait HostExt {
     /// `versionCode` of another installed package, `None` when it is not installed (or not
     /// visible — API 30+ package visibility needs `QUERY_ALL_PACKAGES` or a `<queries>` entry).
     fn installed_version_code(&self, package: &str) -> Option<i64> {
+        let _ = package;
+        None
+    }
+    /// Path of another installed package's `base.apk` (`ApplicationInfo.sourceDir`), readable by
+    /// any app; `None` when it is not installed or visible, or when it ships as split APKs.
+    fn installed_apk_path(&self, package: &str) -> Option<String> {
         let _ = package;
         None
     }
@@ -2419,6 +2464,9 @@ impl HostExt for Host {
     }
     fn installed_version_code(&self, package: &str) -> Option<i64> {
         jni_installed_version_code(package)
+    }
+    fn installed_apk_path(&self, package: &str) -> Option<String> {
+        jni_installed_apk_path(package)
     }
     fn request_overlay_permission(&self) {
         self.drv_enqueue(K_REQ_OVERLAY_PERM, None, None, 0);
