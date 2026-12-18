@@ -1,6 +1,7 @@
 package com.github.egui_mobile;
 
 import android.app.NativeActivity;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -27,6 +28,8 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
@@ -191,51 +194,95 @@ public class EguiNativeActivity extends NativeActivity {
     // appears (STATUS_PENDING_USER_ACTION is delivered as a broadcast, not raised by the system),
     // and a refusal is silent. This latches the outcome for Rust to drain.
 
-    /** Broadcast the install session reports its outcome on. Matches `self_update` in host.rs. */
+    /** Broadcast the install session reports its outcome on. */
     private static final String INSTALL_ACTION = "com.egui.SELF_UPDATE";
 
-    private BroadcastReceiver installReceiver;
-    /** 0 nothing since the last drain, 1 installed, 2 failed. */
-    private volatile int installStatus;
-    /** Why it failed; kept past the status drain so Rust can read it second. */
-    private volatile String installMessage = "";
+    private static final String INSTALL_REQUEST = "com.egui.INSTALL_REQUEST";
+    private volatile BroadcastReceiver installReceiver;
+    private volatile long installRequest;
+    private boolean copyingApk;
+    /** 0 pending, 1 installed, 2 failed. Access under the activity lock. */
+    private int installStatus;
+    private String installMessage = "";
+
+    private synchronized void installResult(long request, int status, String message) {
+        if (request != installRequest) return;
+        installMessage = message;
+        installStatus = status;
+    }
+
+    /** Called by the render thread. Only the path crosses JNI. */
+    public synchronized void installApk(String path) {
+        // A duplicate request must not invalidate the first session's confirmation.
+        if (copyingApk) return;
+        final long request = SystemClock.elapsedRealtimeNanos();
+        installRequest = request;
+        installStatus = 0;
+        installMessage = "";
+        if (installReceiver == null) {
+            installResult(request, 2, "Installer unavailable.");
+            return;
+        }
+        copyingApk = true;
+        try {
+            new Thread(() -> stageApk(path, request), "egui-install").start();
+        } catch (RuntimeException | OutOfMemoryError e) {
+            copyingApk = false;
+            installResult(request, 2, "Could not start the installer.");
+            Log.e("EguiHost", "Cannot start install worker", e);
+        }
+    }
+
+    private void stageApk(String path, long request) {
+        try {
+            Intent intent = new Intent(INSTALL_ACTION).setPackage(getPackageName());
+            intent.putExtra(INSTALL_REQUEST, request);
+            // PackageInstaller fills in status and the confirmation intent.
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
+            PendingIntent result = PendingIntent.getBroadcast(this, (int) request, intent, flags);
+            ApkInstaller.install(getPackageManager().getPackageInstaller(), new File(path), result.getIntentSender());
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            Log.e("EguiHost", "Failed to stage APK", e);
+            installResult(request, 2, "Could not prepare the APK (" + e.getClass().getSimpleName() + ").");
+        } finally {
+            synchronized (this) {
+                copyingApk = false;
+            }
+        }
+    }
 
     private void registerInstallReceiver() {
         installReceiver =
                 new BroadcastReceiver() {
                     @Override
                     public void onReceive(Context context, Intent intent) {
+                        long request = intent.getLongExtra(INSTALL_REQUEST, -1);
+                        if (request != installRequest) return;
                         int status =
                                 intent.getIntExtra(
                                         PackageInstaller.EXTRA_STATUS,
                                         PackageInstaller.STATUS_FAILURE);
                         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                            // The system's confirm dialog. It arrives as an Intent to launch, and
-                            // the install stalls forever if nobody launches it.
                             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-                            if (confirm != null) {
-                                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                try {
-                                    startActivity(confirm);
-                                } catch (Throwable t) {
-                                    installStatus = 2;
-                                    installMessage = "Could not show the install dialog: " + t;
-                                }
+                            if (confirm == null) {
+                                installResult(request, 2, "The installer did not send a confirmation dialog.");
+                                return;
+                            }
+                            try {
+                                startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                            } catch (RuntimeException e) {
+                                Log.e("EguiHost", "Cannot open install dialog", e);
+                                installResult(request, 2, "Could not open the install dialog.");
                             }
                             return;
                         }
                         String detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
                         if (status == PackageInstaller.STATUS_SUCCESS) {
-                            installStatus = 1;
-                            installMessage = "";
+                            installResult(request, 1, "");
                         } else {
-                            installStatus = 2;
-                            // The message carries INSTALL_FAILED_* for the cases worth naming (a
-                            // signing-key mismatch above all), so it is passed through verbatim.
-                            installMessage =
-                                    detail != null && !detail.isEmpty()
-                                            ? detail
-                                            : "Install failed (status " + status + ")";
+                            installResult(request, 2, detail != null && !detail.isEmpty()
+                                    ? detail : "Install failed (status " + status + ")");
                         }
                     }
                 };
@@ -296,14 +343,14 @@ public class EguiNativeActivity extends NativeActivity {
     public static final int REQUEST_MEDIA_PERMS = 0x5671;
 
     /** Read and clear the install outcome: 0 nothing, 1 installed, 2 failed. */
-    public int takeInstallStatus() {
+    public synchronized int takeInstallStatus() {
         int was = installStatus;
         installStatus = 0;
         return was;
     }
 
     /** Why the last install failed, or "". Read after {@link #takeInstallStatus()}. */
-    public String getInstallMessage() {
+    public synchronized String getInstallMessage() {
         String msg = installMessage;
         return msg == null ? "" : msg;
     }

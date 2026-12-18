@@ -269,8 +269,8 @@ struct StoreApp {
     queue_failed: usize,
     /// Slug whose detail sheet is open.
     detail: Option<String>,
-    /// Slug handed to PackageInstaller and not yet settled.
-    installing: Option<String>,
+    /// Expected new package version, when a version change can confirm a missing callback.
+    installing: Option<(String, i64)>,
 }
 
 impl StoreApp {
@@ -544,7 +544,11 @@ impl StoreApp {
                         outcome.wire_size,
                         if outcome.failed.is_empty() { String::new() } else { format!(" after {:?}", outcome.failed) }
                     );
-                    self.installing = Some(slug);
+                    self.installing = self.apps.iter().find(|app| app.slug == slug).and_then(|app| {
+                        let target = i64::try_from(app.latest.as_ref()?.version_code).ok()?;
+                        let installed = self.installed.get(&app.package).copied().unwrap_or(0);
+                        (target > installed).then(|| (app.package.clone(), target))
+                    });
                     if !self.queue_active() {
                         self.set_status(format!("handing to the installer… ({} {})", outcome.route, fmt_size(outcome.wire_size)), false);
                     }
@@ -577,7 +581,7 @@ impl StoreApp {
                     let why = host.install_message();
                     self.set_status(
                         if why.is_empty() {
-                            "the installer refused it".to_string()
+                            "Could not start the Android installer.".to_string()
                         } else {
                             format!("install failed — {why}")
                         },
@@ -590,12 +594,14 @@ impl StoreApp {
             if Instant::now() > until {
                 self.watch_until = None;
                 self.scan_installed(host);
-                let slug = self.installing.take();
-                let still_old = slug
-                    .and_then(|s| self.apps.iter().find(|a| a.slug == s))
-                    .is_some_and(|a| self.has_update(a));
-                if still_old {
+                let updated = self.installing.take().is_some_and(|(package, target)| {
+                    self.installed.get(&package).is_some_and(|&code| code >= target)
+                });
+                if updated {
+                    self.set_status("installed", false);
+                } else {
                     self.note_queue_failure();
+                    self.set_status("No confirmation from Android. Check the installer or try again.", true);
                 }
             } else if self.last_scan.elapsed() > Duration::from_secs(2) {
                 self.scan_installed(host);
@@ -824,7 +830,8 @@ impl StoreApp {
                     egui::Button::new(text)
                 }
                 .min_size(egui::vec2(half, 46.0));
-                let can = host.can_install_packages() && !self.download.busy() && !self.queue_active();
+                let can = host.can_install_packages() && !self.download.busy()
+                    && !self.queue_active() && self.watch_until.is_none();
                 if ui.add_enabled(can, install).clicked() {
                     self.start_download(ctx.clone(), host, entry);
                 }
@@ -1068,7 +1075,7 @@ impl EguiApp for StoreApp {
             let label = if split { "Check" } else { "Check for updates" };
             let check = egui::Button::new(egui::RichText::new(format!("{}  {label}", icons::REFRESH)).size(15.0))
                 .min_size(egui::vec2(w, 46.0));
-            if ui.add_enabled(!self.refresh.busy() && !queue_active, check).clicked() {
+            if ui.add_enabled(!self.refresh.busy() && !queue_active && self.watch_until.is_none(), check).clicked() {
                 self.do_refresh(ctx.clone());
             }
             if queue_active {
