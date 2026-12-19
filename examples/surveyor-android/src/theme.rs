@@ -49,7 +49,7 @@ pub fn apply(ctx: &egui::Context) {
     v.window_fill = glass(16, 12, 26, 120);
     v.extreme_bg_color = Color32::from_rgb(9, 7, 14);
     v.faint_bg_color = Color32::from_rgb(12, 10, 18);
-    v.code_bg_color = Color32::from_rgb(7, 5, 11);
+    v.code.bg_color = Color32::from_rgb(7, 5, 11);
     v.window_stroke = Stroke::new(1.0, RIM_BRIGHT);
     v.window_corner_radius = 10.0.into();
     v.menu_corner_radius = 10.0.into();

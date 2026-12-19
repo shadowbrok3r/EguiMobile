@@ -86,6 +86,7 @@ fn desktop_project_json_round_trips_into_the_plugin() {
                             profile,
                             pin,
                             tab.circuit.board_pos,
+                            0,
                         )
                     }
                     wirelab_core::circuit::Endpoint::Terminal { comp, terminal } => {
@@ -98,6 +99,7 @@ fn desktop_project_json_round_trips_into_the_plugin() {
                             .unwrap_or_else(|| panic!("terminal {terminal}"));
                         wirelab_core::geometry::terminal_world_pos(c, def, idx)
                     }
+                    wirelab_core::circuit::Endpoint::Hole { .. } => continue,
                 };
                 assert!(pos[0].is_finite() && pos[1].is_finite());
             }

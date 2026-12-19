@@ -29,6 +29,17 @@ impl MicPath {
     }
 }
 
+/// The answer to keeping models in the folder other apps read too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareModels {
+    #[default]
+    Unasked,
+    Declined,
+    /// Packs are moved whenever Android allows it, also after a restart.
+    Accepted,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -45,6 +56,7 @@ pub struct Settings {
     /// Tell a recording's voices apart once it is transcribed, and label each speaker's turns.
     pub speakers: bool,
     pub mic: MicPath,
+    pub share_models: ShareModels,
     /// Debug: replace the NPU with a scripted engine, to exercise the app where there is none.
     pub simulate: bool,
     /// The notification prompt is shown once, on the first recording.
@@ -64,6 +76,7 @@ impl Default for Settings {
             save_text: true,
             speakers: true,
             mic: MicPath::default(),
+            share_models: ShareModels::default(),
             simulate: false,
             notifications_asked: false,
             theme,

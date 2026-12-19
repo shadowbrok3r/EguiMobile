@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.2 — 2026-12-19
+
+egui 0.38.1: text renders faster and single-line fields keep their text centered and crisp.
+
+## v0.4.1 — 2026-12-17
+
+Fix large updates getting stuck before Android shows the installer. Downloads now stream into the installer with one small buffer. Failed attempts release their install session and show an error.
+
+## v0.4.0 — 2026-12-15
+
+Smaller updates: compressed and delta downloads, resume
+
 ## v0.3.2 — 2026-10-21
 
 Use the shared egui-theme-kit preview gallery for theme selection. Includes searchable preset thumbnails and the central mobile picker fixes, with existing appearance and sizing preferences preserved.

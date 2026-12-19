@@ -1,4 +1,4 @@
-# Grab-pass-only fork of backdrop-blur, bumped to egui 0.37 / egui_glow 0.37.
+# Grab-pass-only fork of backdrop-blur, bumped to egui 0.38 / egui_glow 0.38.
 # backdrop-blur-wgpu and the own-loop feature are gone; wgpu/egui-wgpu pins dropped.
 
 [workspace]
@@ -7,7 +7,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-# MSRV = max(1.85 edition-2024 floor, 1.95 egui/egui_glow 0.37) = 1.95.
+# MSRV = max(1.85 edition-2024 floor, 1.95 egui/egui_glow 0.38) = 1.95.
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/abdu-benayad/backdrop-blur"
@@ -22,10 +22,10 @@ backdrop-blur-glow = { path = "crates/backdrop-blur-glow", version = "0.3.0" }
 thiserror = "2"
 
 # Bundles egui's built-in text and emoji fonts.
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # default-features = false keeps egui-winit (and winit) out of the library build.
-# egui_glow 0.37 pins glow 0.17 — the same major our backend uses.
-egui_glow = { version = "0.37", default-features = false }
-egui_kittest = "0.37"
+# egui_glow 0.38 pins glow 0.17 — the same major our backend uses.
+egui_glow = { version = "0.38", default-features = false }
+egui_kittest = "0.38"
 glow = "0.17"
 log = "0.4"

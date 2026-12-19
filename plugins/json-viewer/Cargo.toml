@@ -1,7 +1,7 @@
 [package]
 name = "json_viewer"
 edition = "2024"
-version = "0.1.2"
+version = "0.1.3"
 publish = false
 
 [dependencies]

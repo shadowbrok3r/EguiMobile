@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.1 — 2026-12-19
+
+egui 0.38.1: text renders faster and single-line fields keep their text centered and crisp.
+
+## v0.3.0 — 2026-12-14
+
+Speech models can now be kept in one public folder, ComfyUI/whisper on the phone's storage, so that other apps use the same files instead of keeping their own copy. If a model is installed, Scribe offers once to move it there. Android has to allow it: the button opens the All files access page for Scribe, and the move starts when you come back. The copy is checked before the old one is deleted, the move waits while you record, and it starts again by itself if the app is closed half way. New downloads go to the shared folder too. Without the permission everything stays as it was. Notes and recordings are not moved. A shared copy Scribe cannot use, because it is damaged, a different version or made for another phone, is named in Settings and never replaces Scribe's own. If you cancel the move it does not start again by itself. Removing a model in Settings now says which folder it goes from and when other apps may be using it.
+
 ## v0.2.2 — 2026-11-11
 
 A note's screen is rearranged. The player moved to a bar at the bottom that is always in view, with the buttons beside it gathered into two menus: Share (Copy, Share text, Share file, Share audio) and More (Pin, Transcribe again, Delete). The text scrolls in its own area, at most about 70% of the screen, and Speakers, Transcript and Timeline fold away under their headings. Each speaker has a colour: it bands their turns in the text and marks their rows in the timeline and their name under Speakers. The timeline lights the part being played, and tapping the text puts the cursor on the word you tapped instead of at the end.

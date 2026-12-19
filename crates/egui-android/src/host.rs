@@ -2,8 +2,8 @@
 //! the core `drv_*` API and dispatches to Android through JNI (jni 0.21; the raw JavaVM/Activity
 //! come from `ndk-context`, so android-activity's internal jni version is irrelevant).
 //!
-//! Everything here runs on the render thread. Capabilities that are thread-safe or use
-//! `startActivity`/`NotificationManager`/`PackageInstaller` work directly. Capabilities that
+//! The render thread dispatches requests. The activity streams APKs on a worker thread.
+//! Capabilities that use `startActivity` or `NotificationManager` work directly. Capabilities that
 //! require the Java UI thread (toast, an overlay `WindowManager` view, a foreground `Service`)
 //! need a bundled Kotlin helper and are the next pass — their permission/gating flows are already
 //! wired here.
@@ -1875,125 +1875,15 @@ fn haptic_ms(kind: i32) -> i64 {
 
 // ── Marquee: self-update, install/overlay permission ─────────────────────────
 
-/// Install an APK the app has on disk, via `PackageInstaller.Session` (streams the bytes, so no
-/// FileProvider is needed). The system shows its confirm dialog; the result broadcast is
-/// best-effort (no receiver is registered without the Kotlin pass).
-fn self_update(apk_path: &str) {
-    let bytes = match std::fs::read(apk_path) {
-        Ok(b) => b,
-        Err(e) => {
-            log::error!("self_update: reading {apk_path}: {e}");
-            return;
-        }
-    };
-    with_activity(|env, activity| {
-        let pm = env
-            .call_method(
-                activity,
-                "getPackageManager",
-                "()Landroid/content/pm/PackageManager;",
-                &[],
-            )?
-            .l()?;
-        let installer = env
-            .call_method(
-                &pm,
-                "getPackageInstaller",
-                "()Landroid/content/pm/PackageInstaller;",
-                &[],
-            )?
-            .l()?;
-        let params = env.new_object(
-            "android/content/pm/PackageInstaller$SessionParams",
-            "(I)V",
-            &[JValue::Int(1)], // MODE_FULL_INSTALL
-        )?;
-        let session_id = env
-            .call_method(
-                &installer,
-                "createSession",
-                "(Landroid/content/pm/PackageInstaller$SessionParams;)I",
-                &[(&params).into()],
-            )?
-            .i()?;
-        let session = env
-            .call_method(
-                &installer,
-                "openSession",
-                "(I)Landroid/content/pm/PackageInstaller$Session;",
-                &[JValue::Int(session_id)],
-            )?
-            .l()?;
-        let name = env.new_string("egui-update")?;
-        let out = env
-            .call_method(
-                &session,
-                "openWrite",
-                "(Ljava/lang/String;JJ)Ljava/io/OutputStream;",
-                &[(&name).into(), JValue::Long(0), JValue::Long(-1)],
-            )?
-            .l()?;
-        for chunk in bytes.chunks(1 << 16) {
-            let arr = env.byte_array_from_slice(chunk)?;
-            env.call_method(
-                &out,
-                "write",
-                "([BII)V",
-                &[(&arr).into(), JValue::Int(0), JValue::Int(chunk.len() as i32)],
-            )?;
-        }
-        env.call_method(
-            &session,
-            "fsync",
-            "(Ljava/io/OutputStream;)V",
-            &[(&out).into()],
-        )?;
-        env.call_method(&out, "close", "()V", &[])?;
+// Only the path crosses JNI. The activity streams from disk on its installer worker.
+static INSTALL_DISPATCH_FAILED: AtomicBool = AtomicBool::new(false);
 
-        let act = env.new_string("com.egui.SELF_UPDATE")?;
-        let intent = env.new_object(
-            "android/content/Intent",
-            "(Ljava/lang/String;)V",
-            &[(&act).into()],
-        )?;
-        // Explicit, via the package. FLAG_MUTABLE is mandatory here — PackageInstaller delivers
-        // EXTRA_STATUS / EXTRA_STATUS_MESSAGE / EXTRA_INTENT as fill-in extras, which an immutable
-        // PendingIntent drops — and from targetSdk 34 the system *throws* on a mutable PendingIntent
-        // whose Intent names neither a component nor a package, which killed the whole commit.
-        let pkg = package_name(env, activity)?;
-        let jpkg = env.new_string(pkg)?;
-        env.call_method(
-            &intent,
-            "setPackage",
-            "(Ljava/lang/String;)Landroid/content/Intent;",
-            &[(&jpkg).into()],
-        )?;
-        // FLAG_MUTABLE (1<<25) | FLAG_UPDATE_CURRENT (1<<27)
-        let flags = 0x0200_0000 | 0x0800_0000;
-        let pi = env
-            .call_static_method(
-                "android/app/PendingIntent",
-                "getBroadcast",
-                "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
-                &[
-                    JValue::Object(activity),
-                    JValue::Int(0),
-                    (&intent).into(),
-                    JValue::Int(flags),
-                ],
-            )?
-            .l()?;
-        let sender = env
-            .call_method(&pi, "getIntentSender", "()Landroid/content/IntentSender;", &[])?
-            .l()?;
-        env.call_method(
-            &session,
-            "commit",
-            "(Landroid/content/IntentSender;)V",
-            &[(&sender).into()],
-        )?;
-        Ok(())
+fn self_update(apk_path: &str) {
+    let started = with_native_activity(|env, activity| {
+        let path = env.new_string(apk_path)?;
+        env.call_method(activity, "installApk", "(Ljava/lang/String;)V", &[(&path).into()])?.v()
     });
+    INSTALL_DISPATCH_FAILED.store(started.is_none(), Ordering::Release);
 }
 
 fn start_settings_for_package(action: &str) {
@@ -2192,6 +2082,45 @@ fn jni_installed_version_code(pkg: &str) -> Option<i64> {
     })
 }
 
+/// `ApplicationInfo.sourceDir` of an installed package, the path of its `base.apk`; `None` when it
+/// is not installed or not visible, or when it is split (`splitSourceDirs` non-empty), since the
+/// base alone is then not the whole app.
+fn jni_installed_apk_path(pkg: &str) -> Option<String> {
+    with_activity(|env, activity| {
+        let pm = env
+            .call_method(
+                activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )?
+            .l()?;
+        let jpkg = env.new_string(pkg)?;
+        let info = env
+            .call_method(
+                &pm,
+                "getApplicationInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+                &[(&jpkg).into(), JValue::Int(0)],
+            )?
+            .l()?;
+        let splits = env.get_field(&info, "splitSourceDirs", "[Ljava/lang/String;")?.l()?;
+        if !splits.is_null() {
+            let splits = jni::objects::JObjectArray::from(splits);
+            if env.get_array_length(&splits)? > 0 {
+                return Ok(String::new());
+            }
+        }
+        let dir = env.get_field(&info, "sourceDir", "Ljava/lang/String;")?.l()?;
+        if dir.is_null() {
+            return Ok(String::new());
+        }
+        let s: JString = dir.into();
+        Ok(env.get_string(&s)?.into())
+    })
+    .filter(|path| !path.is_empty())
+}
+
 /// Screen-orientation request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScreenOrientation {
@@ -2247,6 +2176,12 @@ pub trait HostExt {
     /// `versionCode` of another installed package, `None` when it is not installed (or not
     /// visible — API 30+ package visibility needs `QUERY_ALL_PACKAGES` or a `<queries>` entry).
     fn installed_version_code(&self, package: &str) -> Option<i64> {
+        let _ = package;
+        None
+    }
+    /// Path of another installed package's `base.apk` (`ApplicationInfo.sourceDir`), readable by
+    /// any app; `None` when it is not installed or visible, or when it ships as split APKs.
+    fn installed_apk_path(&self, package: &str) -> Option<String> {
         let _ = package;
         None
     }
@@ -2420,6 +2355,9 @@ impl HostExt for Host {
     fn installed_version_code(&self, package: &str) -> Option<i64> {
         jni_installed_version_code(package)
     }
+    fn installed_apk_path(&self, package: &str) -> Option<String> {
+        jni_installed_apk_path(package)
+    }
     fn request_overlay_permission(&self) {
         self.drv_enqueue(K_REQ_OVERLAY_PERM, None, None, 0);
     }
@@ -2485,6 +2423,9 @@ impl HostExt for Host {
         jni_load_device_bytes(video, id)
     }
     fn take_install_status(&self) -> i32 {
+        if INSTALL_DISPATCH_FAILED.swap(false, Ordering::AcqRel) {
+            return 2;
+        }
         jni_take_install_status().unwrap_or(0)
     }
     fn install_message(&self) -> String {

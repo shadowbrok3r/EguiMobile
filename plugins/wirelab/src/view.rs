@@ -1494,6 +1494,12 @@ impl ProjectView {
             TerminalRole::Vcc => "V+",
             TerminalRole::Gnd => "G",
             TerminalRole::Signal => "SIG",
+            TerminalRole::Positive => "+",
+            TerminalRole::Negative => "-",
+            TerminalRole::InPos => "IN+",
+            TerminalRole::InNeg => "IN-",
+            TerminalRole::OutPos => "OUT+",
+            TerminalRole::OutNeg => "OUT-",
         }
     }
 
@@ -1787,7 +1793,7 @@ impl ProjectView {
                 match ep {
                     Endpoint::BoardPin { key } => {
                         let pin = profile.pins.iter().find(|p| &p.key == key)?;
-                        Some(geometry::board_pin_world_pos(profile, pin, tab.circuit.board_pos))
+                        Some(geometry::board_pin_world_pos(profile, pin, tab.circuit.board_pos, 0))
                     }
                     Endpoint::Terminal { comp, terminal } => {
                         let c = tab.circuit.components.get(comp)?;
@@ -1795,6 +1801,8 @@ impl ProjectView {
                         let idx = def.terminals.iter().position(|t| &t.id == terminal)?;
                         Some(geometry::terminal_world_pos(c, def, idx))
                     }
+                    // Breadboards are not drawn here.
+                    Endpoint::Hole { .. } => None,
                 }
             };
             // Exit direction / body clearance, matching the desktop so wires
@@ -1826,11 +1834,12 @@ impl ProjectView {
                             Some([t[0] - c.pos[0], t[1] - c.pos[1]])
                         })
                         .unwrap_or([0.0, 0.0]),
+                    Endpoint::Hole { .. } => [0.0, 0.0],
                 }
             };
             let clearance = |ep: &Endpoint| -> f32 {
                 match ep {
-                    Endpoint::BoardPin { .. } => 0.0,
+                    Endpoint::BoardPin { .. } | Endpoint::Hole { .. } => 0.0,
                     Endpoint::Terminal { comp, .. } => tab
                         .circuit
                         .components
@@ -1885,7 +1894,8 @@ impl ProjectView {
 
             // Board pins (also tappable endpoints).
             for pin in &profile.pins {
-                let w = geometry::board_pin_world_pos(profile, pin, tab.circuit.board_pos);
+                // Rotation 0: the board is drawn unrotated.
+                let w = geometry::board_pin_world_pos(profile, pin, tab.circuit.board_pos, 0);
                 // Live GPIOs recolor by mode/level; the rest keep the kind palette.
                 let live_pin = pin.kind.gpio().zip(bank).map(|(g, bank)| {
                     let d = bank.get(g);

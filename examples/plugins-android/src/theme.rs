@@ -65,7 +65,7 @@ pub fn apply(ctx: &egui::Context) {
     v.window_fill = glass(19, 17, 30, 232);
     v.extreme_bg_color = Color32::from_rgb(8, 7, 13);
     v.faint_bg_color = Color32::from_rgb(11, 10, 16);
-    v.code_bg_color = Color32::from_rgb(6, 5, 10);
+    v.code.bg_color = Color32::from_rgb(6, 5, 10);
     v.window_stroke = Stroke::new(1.2, RIM_BRIGHT);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
@@ -112,7 +112,8 @@ pub fn apply(ctx: &egui::Context) {
     w.open.fg_stroke = Stroke::new(1.0, INK);
     w.open.corner_radius = radius;
 
-    v.striped = true;
+    v.grid.striped = true;
+    v.table.striped = true;
     v.collapsing_header_frame = true;
     v.indent_has_left_vline = true;
     ctx.set_visuals(v);

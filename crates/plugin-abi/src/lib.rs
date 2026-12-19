@@ -15,7 +15,7 @@ pub const ABI_VERSION: u32 = 1;
 
 /// egui minor version whose serde encoding rides the wire (`RawInput`, `TextureOptions`, …).
 /// Host and guest must agree; bump alongside workspace egui upgrades.
-pub const WIRE_FORMAT: u32 = 37;
+pub const WIRE_FORMAT: u32 = 38;
 
 /// Import module name the guest links host functions from.
 pub const HOST_MODULE: &str = "egui_plugin_host";
@@ -181,7 +181,7 @@ pub enum HostCallResponse {
 // epaint ↔ wire conversion
 // -------------------------------------------------------------------------------------------
 
-/// Convert tessellated primitives to wire form. Returns the number of skipped paint callbacks.
+/// Convert tessellated primitives to wire form. Returns the number of skipped paint callbacks and clear rects.
 pub fn primitives_to_wire(primitives: &[ClippedPrimitive]) -> (Vec<WirePrimitive>, u32) {
     let mut out = Vec::with_capacity(primitives.len());
     let mut skipped = 0u32;
@@ -198,7 +198,7 @@ pub fn primitives_to_wire(primitives: &[ClippedPrimitive]) -> (Vec<WirePrimitive
                 vertices: bytemuck::cast_slice(&mesh.vertices).to_vec(),
                 indices: bytemuck::cast_slice(&mesh.indices).to_vec(),
             }),
-            Primitive::Callback(_) => skipped += 1,
+            Primitive::Callback(_) | Primitive::Clear(_) => skipped += 1,
         }
     }
     (out, skipped)
@@ -281,11 +281,8 @@ pub fn wire_to_image_delta(ts: &WireTextureSet) -> Option<ImageDelta> {
         .chunks_exact(4)
         .map(|c| egui::Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]))
         .collect();
-    let image = egui::ColorImage {
-        size: [w as usize, h as usize],
-        pixels,
-        source_size: egui::vec2(ts.source_size[0], ts.source_size[1]),
-    };
+    let image = egui::ColorImage::new([w as usize, h as usize], pixels)
+        .with_source_size(egui::vec2(ts.source_size[0], ts.source_size[1]));
     Some(ImageDelta {
         image: ImageData::Color(std::sync::Arc::new(image)),
         options: ts.options,
@@ -296,10 +293,10 @@ pub fn wire_to_image_delta(ts: &WireTextureSet) -> Option<ImageDelta> {
 fn image_data_to_rgba(image: &ImageData) -> ([u32; 2], [f32; 2], Vec<u8>) {
     match image {
         ImageData::Color(c) => {
-            let size = [c.size[0] as u32, c.size[1] as u32];
-            let source_size = [c.source_size.x, c.source_size.y];
-            let mut bytes = Vec::with_capacity(c.pixels.len() * 4);
-            for p in &c.pixels {
+            let size = [c.width() as u32, c.height() as u32];
+            let source_size = [c.source_size().x, c.source_size().y];
+            let mut bytes = Vec::with_capacity(c.pixels().len() * 4);
+            for p in c.pixels() {
                 bytes.extend_from_slice(&p.to_array());
             }
             (size, source_size, bytes)

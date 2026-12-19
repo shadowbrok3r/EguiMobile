@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.5 — 2026-12-19
+
+- egui 0.38.1: text renders faster and single-line fields keep their text centered and crisp.
+
 ## v0.6.2 — 2026-10-26
 
 - Tell the paired desktop which app opened each routed connection, so it can decrypt browsers and pass other apps such as Instagram straight through instead of failing their first connection.

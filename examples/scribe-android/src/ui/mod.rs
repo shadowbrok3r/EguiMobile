@@ -3,6 +3,7 @@
 pub mod notes;
 pub mod record;
 pub mod settings;
+pub mod sharing;
 
 use egui::{Color32, Frame, Response, RichText, Ui};
 use egui_icon_pack::phosphor_regular as svg;
