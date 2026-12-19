@@ -266,7 +266,7 @@ dev-sync, and native `net.http.*`/`net.tcp.*`/`net.udp.*`/`ssh.*` ops on both). 
 
 ## Versions
 
-egui 0.37 · egui-wgpu 0.37 · wgpu 30 · wasmtime 47 · Rust 2024 edition.
+egui 0.38 · egui-wgpu 0.38 · wgpu 30 · wasmtime 47 · Rust 2024 edition.
 
 ## License
 

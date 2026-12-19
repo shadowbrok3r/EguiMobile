@@ -80,7 +80,7 @@ pub fn apply(ctx: &egui::Context) {
     // carry alpha too — an opaque well is a matte rectangle in the middle of the glass.
     v.faint_bg_color = rgba(18, 16, 26, 190);
     v.extreme_bg_color = rgba(14, 12, 22, 200);
-    v.code_bg_color = rgba(11, 10, 18, 205);
+    v.code.bg_color = rgba(11, 10, 18, 205);
     v.window_stroke = Stroke::new(1.2, RIM_BRIGHT);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
@@ -99,7 +99,8 @@ pub fn apply(ctx: &egui::Context) {
 
     widget_palette(&mut v.widgets);
 
-    v.striped = true;
+    v.grid.striped = true;
+    v.table.striped = true;
     v.collapsing_header_frame = true;
     v.indent_has_left_vline = true;
     ctx.set_visuals(v);
@@ -361,7 +362,7 @@ mod tests {
             ("selection", v.selection.bg_fill),
             ("striped row", v.faint_bg_color),
             ("text well", v.extreme_bg_color),
-            ("code block", v.code_bg_color),
+            ("code block", v.code.bg_color),
             ("card", card().fill),
             ("bar", bar().fill),
             ("painted surface", SURFACE),

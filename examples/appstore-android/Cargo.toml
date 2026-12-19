@@ -25,7 +25,7 @@ tls = ["reqwest/rustls-no-provider", "dep:rustls", "dep:webpki-roots"]
 egui-mobile-theme = { path = "../../crates/egui-mobile-theme" }
 egui-mobile = { path = "../../crates/egui-mobile" }
 # Bundles NotoEmoji and emoji-icon-font into the default font chains.
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # Launcher icons the store extracted from each APK; PNG only, pure Rust so it
 # cross-compiles to the NDK with no system libs.
 image = { version = "0.25", default-features = false, features = ["png"] }

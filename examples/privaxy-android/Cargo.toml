@@ -13,8 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 egui-mobile = { path = "../../crates/egui-mobile" }
 # Bundles NotoEmoji and emoji-icon-font into the default font chains.
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
-egui-icon-pack = { git = "https://github.com/shadowbrok3r/egui-theme-kit", rev = "162c41da3179cf1ede103f0b160cd1afd20d4952", default-features = false, features = ["phosphor-regular"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui-icon-pack = { git = "https://github.com/shadowbrok3r/egui-theme-kit", rev = "2a7c0b61f2c66087e6a90723490d48fffd70708c", default-features = false, features = ["phosphor-regular"] }
 # Collapsible, syntax-coloured JSON for request and response bodies. Vendored fork of 0.16 —
 # see patches/egui-json-tree; upstream senses drag on every token, which steals the scroll.
 egui_json_tree = { path = "../../patches/egui-json-tree", features = ["serde_json"] }
@@ -84,7 +84,7 @@ privaxy-diagnostics = { git = "https://github.com/shadowbrok3r/privaxy", rev = "
 
 # Real backdrop blur: a grab-pass that samples the live framebuffer inside an egui paint callback,
 # blurs it and composites the frosted pane back. Vendored fork of
-# github.com/abdu-benayad/backdrop-blur bumped to egui 0.37 — see patches/backdrop-blur. Only the
+# github.com/abdu-benayad/backdrop-blur bumped to egui 0.38 — see patches/backdrop-blur. Only the
 # glow path exists, which is why this app runs on Backend::Glow.
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
