@@ -379,7 +379,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "appstore_android"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "backdrop-blur-egui",
  "egui",
@@ -6574,7 +6574,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scribe_android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "android-activity",
  "android_logger",
