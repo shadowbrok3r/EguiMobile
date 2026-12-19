@@ -2,7 +2,7 @@
 name = "scribe_android"
 # Android versionCode is derived from this: (1<<24)|(major<<16)|(minor<<8)|patch.
 # Bump before every release build — the phone only offers an update whose code is strictly greater.
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -113,6 +113,9 @@ name = "android.permission.WAKE_LOCK"
 name = "android.permission.INTERNET"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.VIBRATE"
+# Speech models in /sdcard/ComfyUI/whisper, shared with other apps (All files access).
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
 
 # The shared update bridge talks only to the installed App Store.
 [[package.metadata.android.queries.package]]
