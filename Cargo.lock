@@ -5663,7 +5663,7 @@ dependencies = [
 
 [[package]]
 name = "privaxy_android"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "adblock",
  "android-activity",
@@ -7118,7 +7118,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "surveyor_android"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "backdrop-blur-egui",
  "egui",

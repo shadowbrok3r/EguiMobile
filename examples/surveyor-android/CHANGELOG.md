@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.11 — 2026-12-19
+
+egui 0.38.1: text renders faster and single-line fields keep their text centered and crisp.
+
 ## v0.1.10 — 2026-10-16
 
 egui 0.37: lists scroll with momentum and rubber-band at the ends, and buttons are a little roomier with rounder corners.
