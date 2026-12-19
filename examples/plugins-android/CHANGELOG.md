@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.3 — 2026-12-19
+
+egui 0.38.1: text renders faster and single-line fields keep their text centered and crisp. Plugins moved to the 0.38 plugin format, so update each one from the Store tab (v0.1.3, WireLab v0.2.3); older plugin builds no longer start.
+
 ## v0.3.2 — 2026-10-16
 
 egui 0.37: lists scroll with momentum and rubber-band at the ends, and buttons are a little roomier with rounder corners. Plugins moved to the 0.37 plugin format, so update each one from the Store tab (v0.1.2, WireLab v0.2.2); older plugin builds no longer start.
