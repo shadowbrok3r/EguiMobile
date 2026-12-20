@@ -10,6 +10,10 @@ const BIG_SHARE_MIB: usize = 220;
 
 struct Demo {
     text_actions_test: bool,
+    native_test: bool,
+    native_line: String,
+    native_compose: String,
+    native_log: Vec<String>,
     multiline: String,
     count: u32,
     slider: f32,
@@ -27,6 +31,10 @@ impl Demo {
     fn new(_cc: &CreateContext) -> Self {
         Demo {
             text_actions_test: false,
+            native_test: false,
+            native_line: "native single line".to_owned(),
+            native_compose: String::new(),
+            native_log: Vec::new(),
             multiline: (1..=20).map(|n| format!("Editable line {n}\n")).collect(),
             count: 0,
             slider: 0.5,
@@ -78,6 +86,44 @@ impl Demo {
             log::info!("hello: Enter {}", if pressed { "down" } else { "up" });
         }
         ui.label(format!("Enter: {} down, {} up", self.enter_down, self.enter_up));
+    }
+
+    fn native_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Back to demo").clicked() {
+                self.native_test = false;
+            }
+            ui.heading("Native fields");
+        });
+        ui.label("Single line (Done submits):");
+        let out = egui_mobile::native_text::NativeTextEdit::singleline(&mut self.native_line)
+            .id_salt("native-line")
+            .hint_text("Type here")
+            .show(ui);
+        if out.submitted {
+            self.native_log.push(format!("submitted: {}", self.native_line));
+        }
+        ui.separator();
+        egui::Panel::bottom("native-compose-bar").resizable(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let send = ui.button("Send");
+                let w = ui.available_width();
+                egui_mobile::native_text::NativeTextEdit::multiline(&mut self.native_compose)
+                    .id_salt("native-compose")
+                    .hint_text("Message")
+                    .desired_width(w)
+                    .max_rows(5)
+                    .show(ui);
+                if send.clicked() && !self.native_compose.trim().is_empty() {
+                    self.native_log.push(std::mem::take(&mut self.native_compose));
+                }
+            });
+        });
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            for line in &self.native_log {
+                ui.label(line);
+            }
+        });
     }
 
     fn share_section(&mut self, ui: &mut egui::Ui, host: &Host) {
@@ -147,6 +193,10 @@ impl EguiApp for Demo {
         if let Some(link) = host.take_deep_link() {
             self.deep_link = link;
         }
+        if self.native_test {
+            self.native_page(ui);
+            return;
+        }
         if self.text_actions_test {
             ui.horizontal(|ui| {
                 if ui.button("Back to demo").clicked() {
@@ -168,9 +218,14 @@ impl EguiApp for Demo {
             return;
         }
         ui.heading("egui on Android");
-        if ui.button("Text actions").clicked() {
-            self.text_actions_test = true;
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Text actions").clicked() {
+                self.text_actions_test = true;
+            }
+            if ui.button("Native fields").clicked() {
+                self.native_test = true;
+            }
+        });
         ui.separator();
 
         if ui.button(format!("Tapped {} times", self.count)).clicked() {

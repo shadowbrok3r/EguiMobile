@@ -989,6 +989,50 @@ public class EguiNativeActivity extends NativeActivity {
 
     private static volatile boolean nativeWakeBroken;
 
+    /** Wakes the render loop for an event queued outside the IME bridge. */
+    static void wakeNative() {
+        if (nativeWakeBroken) return;
+        try {
+            nativeImeWake();
+        } catch (Throwable t) {
+            nativeWakeBroken = true;
+        }
+    }
+
+    private EguiNativeField nativeField;
+
+    private EguiNativeField field() {
+        if (nativeField == null) nativeField = new EguiNativeField(this);
+        return nativeField;
+    }
+
+    /** Native text field over egui; see {@link EguiNativeField#show}. */
+    public void fieldShow(
+            long id, String text, int selStart, int selEnd, int x, int y, int w, int h,
+            boolean multi, int maxLines, String hint, int textColor, int hintColor,
+            int highlightColor, int caretColor, float textPx, String font,
+            int padL, int padT, int padR, int padB, int kind, boolean password) {
+        field().show(id, text, selStart, selEnd, x, y, w, h, multi, maxLines, hint, textColor,
+                hintColor, highlightColor, caretColor, textPx, font, padL, padT, padR, padB, kind,
+                password);
+    }
+
+    public void fieldMove(int x, int y, int w, int h, boolean visible) {
+        field().move(x, y, w, h, visible);
+    }
+
+    public void fieldSetText(String text, int selStart, int selEnd) {
+        field().setText(text, selStart, selEnd);
+    }
+
+    public void fieldHide() {
+        if (nativeField != null) nativeField.hide();
+    }
+
+    public String[] fieldTake() {
+        return nativeField == null ? null : nativeField.take();
+    }
+
     /** Foreground transitions, so Rust can fire `on_pause` / `on_resume`. Implemented in
      * egui-android's host. */
     private static native void nativeSetActive(boolean active);
