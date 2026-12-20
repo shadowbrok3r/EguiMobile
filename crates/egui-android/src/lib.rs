@@ -62,6 +62,10 @@ struct Adapter {
     text_actions: text_actions::Dock,
     /// Text field that was being edited when the app went to the background, refocused on resume.
     resume_focus: Option<egui::Id>,
+    /// The keyboard has been open since the native field took over.
+    native_kb_seen: bool,
+    /// Frames the keyboard has been closed under an active native field.
+    native_kb_gone: u16,
 }
 
 impl Adapter {
@@ -78,6 +82,32 @@ impl Adapter {
     const IME_SYNTH_DISMISS_FRAMES: u16 = 6;
     /// Frames to wait after a forced re-show before trying again.
     const IME_RECOVER_COOLDOWN_FRAMES: u16 = 300;
+}
+
+impl Adapter {
+    /// Ends a native edit once its keyboard has been dismissed by the IME's own hide key.
+    fn watch_native_keyboard(&mut self, ctx: &egui::Context) {
+        if egui_mobile_core::native_text::active(ctx).is_none() {
+            self.native_kb_seen = false;
+            self.native_kb_gone = 0;
+            return;
+        }
+        // Polls the field's events in case the JNI wake is unavailable.
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let kb = self.host.keyboard_height();
+        if kb >= Self::IME_OPEN_PT {
+            self.native_kb_seen = true;
+            self.native_kb_gone = 0;
+        } else if self.native_kb_seen && kb < Self::IME_HIDDEN_PT {
+            self.native_kb_gone += 1;
+            if self.native_kb_gone >= 8 {
+                log::debug!("native_field: end, keyboard closed");
+                egui_mobile_core::native_text::end(ctx);
+                self.native_kb_seen = false;
+                self.native_kb_gone = 0;
+            }
+        }
+    }
 }
 
 impl eframe::App for Adapter {
@@ -101,6 +131,7 @@ impl eframe::App for Adapter {
                 } else {
                     // Leaving drops the keyboard, which tears the session down and surrenders focus.
                     self.resume_focus = if self.ime_bridge_hot { self.last_focus } else { None };
+                    egui_mobile_core::native_text::end(ui.ctx());
                     self.app.on_pause(&self.host);
                 }
             }
@@ -186,6 +217,8 @@ impl eframe::App for Adapter {
                 i.events.extend(events);
             });
         }
+        egui_mobile_core::native_text::pump(ui.ctx());
+        self.watch_native_keyboard(ui.ctx());
         let insets = self.host.safe_area_insets();
         // The IME and text toolbar were both removed from screen_rect in raw_input_hook.
         let mut rect = ui.max_rect();
@@ -379,7 +412,8 @@ impl eframe::App for Adapter {
         }
         // Hide a keyboard that is up while no field wants it.
         let keyboard_up = self.host.keyboard_height() >= Self::IME_OPEN_PT;
-        if self.ime_stray.update(now, want_ime || self.ime_bridge_hot, keyboard_up) {
+        let native_active = egui_mobile_core::native_text::active(ui.ctx()).is_some();
+        if self.ime_stray.update(now, want_ime || self.ime_bridge_hot || native_active, keyboard_up) {
             log::info!("egui-android ime: keyboard up with no field focused, hiding it");
             let _ = crate::ime_bridge::set_soft_keyboard(false);
             crate::ime_bridge::discard_pending();
@@ -723,6 +757,7 @@ pub fn run_with_depth(
             egui_mobile_core::overflow::install(&cc.egui_ctx);
             egui_mobile_core::magnifier::install(&cc.egui_ctx);
             egui_mobile_core::text_gestures::install(&cc.egui_ctx);
+            crate::native_field::install(&cc.egui_ctx);
             Ok(Box::new(Adapter {
                 app,
                 host: Host::new(),
@@ -750,6 +785,8 @@ pub fn run_with_depth(
                 ime_show_watch: egui_mobile_core::ime::ShowWatch::default(),
                 text_actions: text_actions::Dock::default(),
                 resume_focus: None,
+                native_kb_seen: false,
+                native_kb_gone: 0,
             }))
         }),
     );
@@ -758,6 +795,7 @@ pub fn run_with_depth(
     }
 }
 
+mod native_field;
 mod text_actions;
 
 pub mod host;

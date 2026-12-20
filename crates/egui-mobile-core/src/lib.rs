@@ -12,6 +12,7 @@ mod host;
 pub mod ime;
 pub mod keyboard;
 pub mod magnifier;
+pub mod native_text;
 pub mod overflow;
 pub mod text_gestures;
 
