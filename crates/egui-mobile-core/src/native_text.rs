@@ -8,6 +8,7 @@
 //!
 //! A runtime without a backend (iOS, desktop, a plugin) gets an ordinary [`egui::TextEdit`].
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, FontId, Id, Rect, Response, Sense, TextStyle, Ui, Vec2};
@@ -32,13 +33,26 @@ pub struct FieldRequest {
     pub caret_color: Color32,
     pub number: bool,
     pub password: bool,
+    /// Styled runs over the text, such as mention chips.
+    pub spans: Vec<FieldSpan>,
+}
+
+/// A styled run of the native field's text, in chars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldSpan {
+    pub chars: Range<usize>,
+    pub color: Color32,
+    /// `TRANSPARENT` for none.
+    pub background: Color32,
+    pub underline: bool,
 }
 
 /// Events from the platform's field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldEvent {
-    /// The whole text and the selection in chars, after any edit or caret move.
-    Text { text: String, selection: (usize, usize) },
+    /// The whole text and the selection in chars, after any edit or caret move. `generation` is
+    /// the last [`NativeTextBackend::set_text`] generation the field had applied.
+    Text { text: String, selection: (usize, usize), generation: u32 },
     /// Content height in points, for a multiline field that grows with its text.
     Height(f32),
     /// Done / Enter on a single-line field.
@@ -50,8 +64,9 @@ pub enum FieldEvent {
 /// Implemented by a runtime that can edit text natively.
 pub trait NativeTextBackend: Send + Sync {
     fn begin(&self, ctx: &egui::Context, req: FieldRequest);
-    /// Replace the text while editing, after the app changed it.
-    fn set_text(&self, text: &str, selection: (usize, usize));
+    /// Replace the text, selection and spans while editing, after the app changed them. Text
+    /// events from before this generation are stale.
+    fn set_text(&self, text: &str, selection: (usize, usize), spans: &[FieldSpan], generation: u32);
     fn end(&self);
     fn take_events(&self) -> Vec<FieldEvent>;
 }
@@ -59,9 +74,11 @@ pub trait NativeTextBackend: Send + Sync {
 #[derive(Default)]
 struct Shared {
     active: Option<Id>,
-    /// The text as the platform last reported it.
+    /// The text as the platform last reported it, or as last pushed to it.
     native_text: String,
+    selection: (usize, usize),
     changed: bool,
+    generation: u32,
     height: Option<f32>,
     submitted: bool,
     blurred: bool,
@@ -98,8 +115,10 @@ pub fn pump(ctx: &egui::Context) {
     if let Ok(mut s) = inst.shared.lock() {
         for ev in events {
             match ev {
-                FieldEvent::Text { text, .. } => {
+                FieldEvent::Text { generation, .. } if generation != s.generation => {}
+                FieldEvent::Text { text, selection, .. } => {
                     s.native_text = text;
+                    s.selection = selection;
                     s.changed = true;
                 }
                 FieldEvent::Height(h) => s.height = Some(h),
@@ -111,7 +130,19 @@ pub fn pump(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// End the native edit, e.g. when the runtime sees the keyboard dismissed.
+/// Report that the user left the native field without the platform saying so, e.g. the runtime
+/// saw the keyboard dismissed; the field's owner ends the edit.
+pub fn blur(ctx: &egui::Context) {
+    let Some(inst) = installed(ctx) else { return };
+    if let Ok(mut s) = inst.shared.lock()
+        && s.active.is_some()
+    {
+        s.blurred = true;
+    }
+    ctx.request_repaint();
+}
+
+/// End the native edit.
 pub fn end(ctx: &egui::Context) {
     let Some(inst) = installed(ctx) else { return };
     if let Ok(mut s) = inst.shared.lock()
@@ -120,6 +151,83 @@ pub fn end(ctx: &egui::Context) {
         s.height = None;
         inst.backend.end();
     }
+}
+
+/// A runtime that edits text natively is installed on `ctx`.
+pub fn is_available(ctx: &egui::Context) -> bool {
+    installed(ctx).is_some()
+}
+
+/// Hand field `req.id` to the platform, ending any other native edit.
+pub fn begin(ctx: &egui::Context, req: FieldRequest) {
+    let Some(inst) = installed(ctx) else { return };
+    {
+        let mut s = inst.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.active.is_some() {
+            inst.backend.end();
+        }
+        *s = Shared {
+            active: Some(req.id),
+            native_text: req.text.clone(),
+            selection: req.selection,
+            ..Shared::default()
+        };
+    }
+    inst.backend.begin(ctx, req);
+    ctx.request_repaint();
+}
+
+/// State of a native edit, with its one-shot flags drained by [`take`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub text: String,
+    /// Selection in chars, unordered.
+    pub selection: (usize, usize),
+    /// The platform changed the text or selection since the last `take`.
+    pub changed: bool,
+    /// Content height in points, once the platform has laid the text out.
+    pub height: Option<f32>,
+    pub submitted: bool,
+    pub blurred: bool,
+}
+
+/// The native edit of field `id`, or `None` when the platform is not editing it.
+pub fn take(ctx: &egui::Context, id: Id) -> Option<Session> {
+    let inst = installed(ctx)?;
+    let mut s = inst.shared.lock().ok()?;
+    if s.active != Some(id) {
+        return None;
+    }
+    Some(Session {
+        text: s.native_text.clone(),
+        selection: s.selection,
+        changed: std::mem::take(&mut s.changed),
+        height: s.height,
+        submitted: std::mem::take(&mut s.submitted),
+        blurred: std::mem::take(&mut s.blurred),
+    })
+}
+
+/// Replace the text, selection and spans of the native edit of field `id`.
+pub fn push(ctx: &egui::Context, id: Id, text: &str, selection: (usize, usize), spans: &[FieldSpan]) {
+    let Some(inst) = installed(ctx) else { return };
+    let generation = {
+        let Ok(mut s) = inst.shared.lock() else { return };
+        if s.active != Some(id) {
+            return;
+        }
+        s.generation = s.generation.wrapping_add(1);
+        s.native_text = text.to_owned();
+        s.selection = selection;
+        s.changed = false;
+        s.generation
+    };
+    inst.backend.set_text(text, selection, spans, generation);
+}
+
+/// Report where the native field of `id` goes this frame; call every frame while it is active.
+pub fn embed(ui: &mut Ui, id: Id, rect: Rect) {
+    egui::EmbeddedView::new(id).above().show_in(ui, rect);
 }
 
 /// Result of [`NativeTextEdit::show`].
@@ -215,9 +323,9 @@ impl<'t> NativeTextEdit<'t> {
     }
 
     pub fn show(self, ui: &mut Ui) -> NativeTextEditOutput {
-        let Some(inst) = installed(ui.ctx()) else {
+        if !is_available(ui.ctx()) {
             return self.fallback(ui);
-        };
+        }
         let id = match self.id_salt {
             Some(salt) => ui.make_persistent_id(salt),
             None => ui.next_auto_id(),
@@ -233,12 +341,12 @@ impl<'t> NativeTextEdit<'t> {
             ui.painter().layout_no_wrap(shown, font.clone(), ui.visuals().text_color())
         };
 
-        let mut shared = inst.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let is_active = shared.active == Some(id);
+        let session = take(ui.ctx(), id);
+        let is_active = session.is_some();
         let min_h = row_h * self.rows as f32;
         let max_h = row_h * self.max_rows.max(self.rows) as f32;
-        let content_h = match (is_active, shared.height) {
-            (true, Some(h)) if self.multiline => h - 2.0 * self.margin.y,
+        let content_h = match session.as_ref().and_then(|s| s.height) {
+            Some(h) if self.multiline => h - 2.0 * self.margin.y,
             _ => galley.size().y,
         };
         let inner_h = if self.multiline { content_h.clamp(min_h, max_h) } else { row_h };
@@ -262,29 +370,24 @@ impl<'t> NativeTextEdit<'t> {
         };
 
         let mut submitted = false;
-        if is_active {
-            egui::EmbeddedView::new(id).above().show_in(ui, rect);
-            if shared.changed {
-                shared.changed = false;
-                if *self.text != shared.native_text {
-                    *self.text = shared.native_text.clone();
+        if let Some(session) = session {
+            embed(ui, id, rect);
+            if session.changed {
+                if *self.text != session.text {
+                    *self.text = session.text.clone();
                     response.mark_changed();
                 }
-            } else if *self.text != shared.native_text {
+            } else if *self.text != session.text {
                 let n = self.text.chars().count();
-                shared.native_text = self.text.clone();
-                inst.backend.set_text(self.text, (n, n));
+                push(ui.ctx(), id, self.text, (n, n), &[]);
             }
-            submitted = std::mem::take(&mut shared.submitted);
+            submitted = session.submitted;
             let pressed_elsewhere = ui.input(|i| {
                 i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
             });
-            let blurred = std::mem::take(&mut shared.blurred);
-            if submitted || blurred || pressed_elsewhere {
-                log::debug!("native_text: end submit={submitted} blur={blurred} press={pressed_elsewhere}");
-                shared.active = None;
-                shared.height = None;
-                inst.backend.end();
+            if submitted || session.blurred || pressed_elsewhere {
+                log::debug!("native_text: end submit={submitted} blur={} press={pressed_elsewhere}", session.blurred);
+                end(ui.ctx());
                 response.mark_changed();
             }
         } else {
@@ -306,15 +409,6 @@ impl<'t> NativeTextEdit<'t> {
                     .map(|p| usize::from(galley.cursor_from_pos(p - text_origin).index))
                     .unwrap_or_else(|| self.text.chars().count())
                     .min(self.text.chars().count());
-                if shared.active.is_some() {
-                    inst.backend.end();
-                }
-                shared.active = Some(id);
-                shared.native_text = self.text.clone();
-                shared.changed = false;
-                shared.height = None;
-                shared.submitted = false;
-                shared.blurred = false;
                 let req = FieldRequest {
                     id,
                     text: self.text.clone(),
@@ -331,10 +425,9 @@ impl<'t> NativeTextEdit<'t> {
                     caret_color: visuals.text_cursor.stroke.color,
                     number: self.number,
                     password: self.password,
+                    spans: Vec::new(),
                 };
-                drop(shared);
-                inst.backend.begin(ui.ctx(), req);
-                ui.ctx().request_repaint();
+                begin(ui.ctx(), req);
             }
         }
         NativeTextEditOutput { response, submitted }

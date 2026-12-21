@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use egui_mobile_core::native_text::{self, FieldEvent, FieldRequest, NativeTextBackend};
-use jni::objects::{JObjectArray, JString, JValue};
+use egui_mobile_core::native_text::{self, FieldEvent, FieldRequest, FieldSpan, NativeTextBackend};
+use jni::objects::{JIntArray, JObjectArray, JString, JValue};
 
 struct Backend {
     /// Pixels per point at the last `begin`, as f32 bits.
@@ -47,6 +47,19 @@ fn argb(c: egui::Color32) -> i32 {
     i32::from_be_bytes([a, r, g, b])
 }
 
+/// Spans flattened to `{start, end, color, background, underline}` ints for Java.
+fn span_array<'l>(env: &mut jni::JNIEnv<'l>, spans: &[FieldSpan]) -> jni::errors::Result<JIntArray<'l>> {
+    let flat: Vec<i32> = spans
+        .iter()
+        .flat_map(|s| {
+            [s.chars.start as i32, s.chars.end as i32, argb(s.color), argb(s.background), s.underline as i32]
+        })
+        .collect();
+    let arr = env.new_int_array(flat.len() as i32)?;
+    env.set_int_array_region(&arr, 0, &flat)?;
+    Ok(arr)
+}
+
 fn px(v: f32, ppp: f32) -> i32 {
     (v * ppp).round() as i32
 }
@@ -64,6 +77,7 @@ impl NativeTextBackend for Backend {
             let text = env.new_string(&req.text)?;
             let hint = env.new_string(&req.hint)?;
             let font = env.new_string(&font)?;
+            let spans = span_array(env, &req.spans)?;
             let args = [
                 JValue::Long(req.id.value() as i64),
                 JValue::Object(&text),
@@ -88,11 +102,12 @@ impl NativeTextBackend for Backend {
                 JValue::Int(px(req.margin.y, ppp)),
                 JValue::Int(if req.number { 1 } else { 0 }),
                 JValue::Bool(req.password.into()),
+                JValue::Object(&spans),
             ];
             env.call_method(
                 activity,
                 "fieldShow",
-                "(JLjava/lang/String;IIIIIIZILjava/lang/String;IIIIFLjava/lang/String;IIIIIZ)V",
+                "(JLjava/lang/String;IIIIIIZILjava/lang/String;IIIIFLjava/lang/String;IIIIIZ[I)V",
                 &args,
             )?;
             Ok(true)
@@ -103,11 +118,18 @@ impl NativeTextBackend for Backend {
         }
     }
 
-    fn set_text(&self, text: &str, selection: (usize, usize)) {
+    fn set_text(&self, text: &str, selection: (usize, usize), spans: &[FieldSpan], generation: u32) {
         crate::host::with_native_activity(|env, activity| {
             let s = env.new_string(text)?;
-            let args = [JValue::Object(&s), JValue::Int(selection.0 as i32), JValue::Int(selection.1 as i32)];
-            env.call_method(activity, "fieldSetText", "(Ljava/lang/String;II)V", &args)?;
+            let spans = span_array(env, spans)?;
+            let args = [
+                JValue::Object(&s),
+                JValue::Int(selection.0 as i32),
+                JValue::Int(selection.1 as i32),
+                JValue::Object(&spans),
+                JValue::Int(generation as i32),
+            ];
+            env.call_method(activity, "fieldSetText", "(Ljava/lang/String;II[II)V", &args)?;
             Ok(())
         });
     }
@@ -149,10 +171,11 @@ fn parse(s: &str, ppp: f32) -> Option<FieldEvent> {
     let (tag, rest) = s.split_at_checked(1)?;
     match tag {
         "T" => {
-            let mut it = rest.splitn(3, ',');
+            let mut it = rest.splitn(4, ',');
+            let generation = it.next()?.parse::<i32>().ok()? as u32;
             let a = it.next()?.parse().ok()?;
             let b = it.next()?.parse().ok()?;
-            Some(FieldEvent::Text { text: it.next()?.to_owned(), selection: (a, b) })
+            Some(FieldEvent::Text { text: it.next()?.to_owned(), selection: (a, b), generation })
         }
         "H" => Some(FieldEvent::Height(rest.parse::<f32>().ok()? / ppp)),
         "E" => Some(FieldEvent::Submit),
