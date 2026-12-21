@@ -1011,18 +1011,18 @@ public class EguiNativeActivity extends NativeActivity {
             long id, String text, int selStart, int selEnd, int x, int y, int w, int h,
             boolean multi, int maxLines, String hint, int textColor, int hintColor,
             int highlightColor, int caretColor, float textPx, String font,
-            int padL, int padT, int padR, int padB, int kind, boolean password) {
+            int padL, int padT, int padR, int padB, int kind, boolean password, int[] spans) {
         field().show(id, text, selStart, selEnd, x, y, w, h, multi, maxLines, hint, textColor,
                 hintColor, highlightColor, caretColor, textPx, font, padL, padT, padR, padB, kind,
-                password);
+                password, spans);
     }
 
     public void fieldMove(int x, int y, int w, int h, boolean visible) {
         field().move(x, y, w, h, visible);
     }
 
-    public void fieldSetText(String text, int selStart, int selEnd) {
-        field().setText(text, selStart, selEnd);
+    public void fieldSetText(String text, int selStart, int selEnd, int[] spans, int generation) {
+        field().setText(text, selStart, selEnd, spans, generation);
     }
 
     public void fieldHide() {

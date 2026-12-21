@@ -101,8 +101,8 @@ impl Adapter {
         } else if self.native_kb_seen && kb < Self::IME_HIDDEN_PT {
             self.native_kb_gone += 1;
             if self.native_kb_gone >= 8 {
-                log::debug!("native_field: end, keyboard closed");
-                egui_mobile_core::native_text::end(ctx);
+                log::debug!("native_field: blur, keyboard closed");
+                egui_mobile_core::native_text::blur(ctx);
                 self.native_kb_seen = false;
                 self.native_kb_gone = 0;
             }
@@ -231,7 +231,9 @@ impl eframe::App for Adapter {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             self.app.update(ui, &self.host);
         });
-        let focused = ui.ctx().memory(|m| m.focused());
+        // A field the platform edits natively owns the keyboard, not the IME bridge.
+        let native_id = egui_mobile_core::native_text::active(ui.ctx());
+        let focused = ui.ctx().memory(|m| m.focused()).filter(|id| Some(*id) != native_id);
         // Enter ended a single-line edit: the TextEdit surrendered focus during the app frame, and
         // pin_text_focus would restore it and keep the keyboard up.
         if self.ime_bridge_hot

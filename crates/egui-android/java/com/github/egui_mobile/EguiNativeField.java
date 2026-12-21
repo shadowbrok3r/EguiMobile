@@ -9,7 +9,12 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.UnderlineSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -45,6 +50,8 @@ final class EguiNativeField {
     private long fieldId;
     private int lastHeight = -1;
     private String fontPath;
+    /** Generation of the last text Rust pushed; tags text events so Rust drops stale ones. */
+    private int generation;
 
     EguiNativeField(EguiNativeActivity activity) {
         this.activity = activity;
@@ -128,7 +135,7 @@ final class EguiNativeField {
         String s = ed.toString();
         int a = Math.max(0, edit.getSelectionStart());
         int b = Math.max(0, edit.getSelectionEnd());
-        push("T" + s.codePointCount(0, Math.min(a, s.length())) + ","
+        push("T" + generation + "," + s.codePointCount(0, Math.min(a, s.length())) + ","
                 + s.codePointCount(0, Math.min(b, s.length())) + "," + s);
     }
 
@@ -163,11 +170,12 @@ final class EguiNativeField {
             long id, String text, int selStart, int selEnd, int x, int y, int w, int h,
             boolean multi, int maxLines, String hint, int textColor, int hintColor,
             int highlightColor, int caretColor, float textPx, String font,
-            int padL, int padT, int padR, int padB, int kind, boolean password) {
+            int padL, int padT, int padR, int padB, int kind, boolean password, int[] spans) {
         activity.runOnUiThread(
                 () -> {
                     ensure();
                     fieldId = id;
+                    generation = 0;
                     multiline = multi;
                     lastHeight = -1;
                     applying = true;
@@ -202,7 +210,7 @@ final class EguiNativeField {
                     applyFont(font);
                     edit.setGravity(multi ? Gravity.TOP | Gravity.START : Gravity.CENTER_VERTICAL | Gravity.START);
                     edit.setPadding(padL, padT, padR, padB);
-                    edit.setText(text);
+                    edit.setText(styled(text, spans));
                     int len = edit.getText().length();
                     edit.setSelection(clamp(utf16(text, selStart), len), clamp(utf16(text, selEnd), len));
                     applying = false;
@@ -230,12 +238,13 @@ final class EguiNativeField {
     }
 
     /** Replace the text while editing, for changes made by the app (e.g. clearing after send). */
-    void setText(String text, int selStart, int selEnd) {
+    void setText(String text, int selStart, int selEnd, int[] spans, int gen) {
         activity.runOnUiThread(
                 () -> {
                     if (edit == null) return;
+                    generation = gen;
                     applying = true;
-                    edit.setText(text);
+                    edit.setText(styled(text, spans));
                     int len = edit.getText().length();
                     edit.setSelection(clamp(utf16(text, selStart), len), clamp(utf16(text, selEnd), len));
                     applying = false;
@@ -291,6 +300,23 @@ final class EguiNativeField {
         } catch (RuntimeException ignored) {
             // Keeps the system font.
         }
+    }
+
+    /** Text with runs of {start, end, color, background, underline} code points applied. */
+    private static CharSequence styled(String text, int[] spans) {
+        if (spans == null || spans.length < 5) return text;
+        SpannableStringBuilder sb = new SpannableStringBuilder(text);
+        int len = text.length();
+        for (int i = 0; i + 4 < spans.length; i += 5) {
+            int a = clamp(utf16(text, spans[i]), len);
+            int b = clamp(utf16(text, spans[i + 1]), len);
+            if (b <= a) continue;
+            int flags = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
+            sb.setSpan(new ForegroundColorSpan(spans[i + 2]), a, b, flags);
+            if ((spans[i + 3] >>> 24) != 0) sb.setSpan(new BackgroundColorSpan(spans[i + 3]), a, b, flags);
+            if (spans[i + 4] != 0) sb.setSpan(new UnderlineSpan(), a, b, flags);
+        }
+        return sb;
     }
 
     private static int clamp(int v, int len) {
