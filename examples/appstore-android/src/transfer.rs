@@ -440,6 +440,8 @@ pub(crate) fn decode_checked(
 pub(crate) struct Target<'a> {
     pub store: &'a str,
     pub slug: &'a str,
+    /// Path of the plain file on the store; `None` is `/{slug}/app.apk`.
+    pub url: Option<&'a str>,
     pub size: u64,
     pub sha256: &'a str,
     pub transfer: Option<&'a Transfer>,
@@ -537,7 +539,10 @@ pub(crate) async fn download(
             Route::Raw => ("", target.size, target.sha256),
         };
         let url = if matches!(route, Route::Raw) {
-            format!("{}/{}/app.apk", target.store, target.slug)
+            match target.url.filter(|u| u.starts_with('/')) {
+                Some(path) => format!("{}{path}", target.store),
+                None => format!("{}/{}/app.apk", target.store, target.slug),
+            }
         } else if url.starts_with('/') {
             format!("{}{url}", target.store)
         } else {

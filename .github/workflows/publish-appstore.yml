@@ -102,9 +102,9 @@ jobs:
         if: steps.gate.outputs.skip == 'false'
         id: ver
         run: |
-          v=$(sed -n 's/^version *= *"\([0-9.]*\)".*/\1/p' examples/${{ matrix.app }}/Cargo.toml | head -1)
+          v=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' examples/${{ matrix.app }}/Cargo.toml | head -1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          IFS=. read -r a b c <<< "$v"
+          IFS=. read -r a b c <<< "${v%%[-+]*}"
           echo "code=$(( (1 << 24) | (a << 16) | (b << 8) | c ))" >> "$GITHUB_OUTPUT"
 
       # A push without a version bump must not fail the run — there is simply
@@ -116,8 +116,12 @@ jobs:
           published=$(curl -sS -H "x-api-key: ${{ secrets.AS_KEY }}" -H 'Accept: application/json' \
             "${{ secrets.AS_URL }}/${{ matrix.slug }}/update.json" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version_code") or 0)' || echo 0)
-          echo "published=$published (building ${{ steps.ver.outputs.code }})"
-          if [ "$published" -ge "${{ steps.ver.outputs.code }}" ]; then
+          # A beta (0.4.3-beta.1) shares its release's code, so it is told apart by name.
+          beta=$(curl -sS -H "x-api-key: ${{ secrets.AS_KEY }}" -H 'Accept: application/json' \
+            "${{ secrets.AS_URL }}/${{ matrix.slug }}/beta/update.json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version_name") or "")' || true)
+          echo "published=$published beta=$beta (building ${{ steps.ver.outputs.code }}, ${{ steps.ver.outputs.version }})"
+          if [ "$published" -ge "${{ steps.ver.outputs.code }}" ] || [ "$beta" = "${{ steps.ver.outputs.version }}" ]; then
             echo "fresh=false" >> "$GITHUB_OUTPUT"
           else
             echo "fresh=true" >> "$GITHUB_OUTPUT"

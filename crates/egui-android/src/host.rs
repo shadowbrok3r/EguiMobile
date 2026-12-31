@@ -46,6 +46,7 @@ const K_NOTIFY_PROGRESS: i32 = 109;
 const K_INSTALL_CA: i32 = 110;
 const K_OPEN_SETTINGS: i32 = 111;
 const K_OPEN_APP_SETTINGS: i32 = 112;
+const K_OPEN_APP: i32 = 113;
 
 /// `K_NOTIFY_PROGRESS` int payload: a percentage, or one of these.
 const PROGRESS_INDETERMINATE: i32 = -1;
@@ -129,6 +130,11 @@ pub fn drain(host: &Host) {
             K_OPEN_SETTINGS => {
                 if let Some(action) = host.drv_str_a() {
                     open_settings_action(&action);
+                }
+            }
+            K_OPEN_APP => {
+                if let Some(package) = host.drv_str_a() {
+                    open_app(&package);
                 }
             }
             K_INSTALL_CA => {
@@ -1028,6 +1034,38 @@ fn open_settings_action(action: &str) {
 
     if done.is_none() {
         log::error!("open_settings: no activity answered {action}");
+    }
+}
+
+/// Bring another installed app to the front through its launcher activity.
+fn open_app(package: &str) {
+    let opened = with_activity(|env, activity| {
+        let pm = env
+            .call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?
+            .l()?;
+        let jpkg = env.new_string(package)?;
+        let intent = env
+            .call_method(
+                &pm,
+                "getLaunchIntentForPackage",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[(&jpkg).into()],
+            )?
+            .l()?;
+        if intent.is_null() {
+            return Ok(false);
+        }
+        env.call_method(
+            activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[(&intent).into()],
+        )?;
+        Ok(true)
+    });
+
+    if opened != Some(true) {
+        log::error!("open_app: {package} has no launcher activity to open");
     }
 }
 
@@ -2082,6 +2120,36 @@ fn jni_installed_version_code(pkg: &str) -> Option<i64> {
     })
 }
 
+/// `versionName` of an installed package; `None` when it is not installed, not visible or unnamed.
+fn jni_installed_version_name(pkg: &str) -> Option<String> {
+    with_activity(|env, activity| {
+        let pm = env
+            .call_method(
+                activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )?
+            .l()?;
+        let jpkg = env.new_string(pkg)?;
+        let info = env
+            .call_method(
+                &pm,
+                "getPackageInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+                &[(&jpkg).into(), JValue::Int(0)],
+            )?
+            .l()?;
+        let name = env.get_field(&info, "versionName", "Ljava/lang/String;")?.l()?;
+        if name.is_null() {
+            return Ok(String::new());
+        }
+        let s: JString = name.into();
+        Ok(env.get_string(&s)?.into())
+    })
+    .filter(|name| !name.is_empty())
+}
+
 /// `ApplicationInfo.sourceDir` of an installed package, the path of its `base.apk`; `None` when it
 /// is not installed or not visible, or when it is split (`splitSourceDirs` non-empty), since the
 /// base alone is then not the whole app.
@@ -2179,6 +2247,11 @@ pub trait HostExt {
         let _ = package;
         None
     }
+    /// `versionName` of another installed package, under the same visibility rules.
+    fn installed_version_name(&self, package: &str) -> Option<String> {
+        let _ = package;
+        None
+    }
     /// Path of another installed package's `base.apk` (`ApplicationInfo.sourceDir`), readable by
     /// any app; `None` when it is not installed or visible, or when it ships as split APKs.
     fn installed_apk_path(&self, package: &str) -> Option<String> {
@@ -2233,6 +2306,9 @@ pub trait HostExt {
     fn install_ca_certificate(&self, der: &[u8], label: impl Into<String>);
     /// Open a Settings screen by action string, e.g. `android.settings.SECURITY_SETTINGS`.
     fn open_settings(&self, action: impl Into<String>);
+    /// Open another installed app by package name, like tapping its launcher icon. The same
+    /// visibility rules as [`installed_version_code`](HostExt::installed_version_code) apply.
+    fn open_app(&self, package: impl Into<String>);
     /// Raise the system's photos-and-videos permission dialog (both kinds, plus Android 14's
     /// partial-access permission). There is no result callback — poll
     /// [`has_media_permission`](HostExt::has_media_permission) for the answer. Android stops
@@ -2355,6 +2431,9 @@ impl HostExt for Host {
     fn installed_version_code(&self, package: &str) -> Option<i64> {
         jni_installed_version_code(package)
     }
+    fn installed_version_name(&self, package: &str) -> Option<String> {
+        jni_installed_version_name(package)
+    }
     fn installed_apk_path(&self, package: &str) -> Option<String> {
         jni_installed_apk_path(package)
     }
@@ -2400,6 +2479,9 @@ impl HostExt for Host {
     }
     fn open_settings(&self, action: impl Into<String>) {
         self.drv_enqueue(K_OPEN_SETTINGS, Some(action.into()), None, 0);
+    }
+    fn open_app(&self, package: impl Into<String>) {
+        self.drv_enqueue(K_OPEN_APP, Some(package.into()), None, 0);
     }
     fn request_media_images_permission(&self) {
         self.drv_enqueue(K_REQ_MEDIA_PERM, None, None, 0);

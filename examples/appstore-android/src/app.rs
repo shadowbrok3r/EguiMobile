@@ -1,55 +1,20 @@
 //! The store UI. Android-only: it drives PackageInstaller through `HostExt`.
 
-use crate::transfer::{self, Progress, Transfer, describe};
+use crate::catalog::{AppEntry, Installed, Offer, is_beta};
+use crate::transfer::{self, Progress, describe};
 use crate::{frost, icons, job::Job, theme};
 
 use egui_mobile::egui;
 use egui_mobile::{CreateContext, EguiApp, Host, HostExt, app};
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const OWN_PACKAGE: &str = "com.kingsofalchemy.appstore";
 
-// ---- wire types (appstore /api/apps) ----
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct ApkMeta {
-    #[serde(default)]
-    version_code: u64,
-    #[serde(default)]
-    version_name: String,
-    #[serde(default)]
-    size: u64,
-    #[serde(default)]
-    sha256: String,
-    #[serde(default)]
-    notes: String,
-    #[serde(default)]
-    published_at: i64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct AppEntry {
-    slug: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    package: String,
-    #[serde(default)]
-    notes: String,
-    #[serde(default)]
-    latest: Option<ApkMeta>,
-    #[serde(default)]
-    has_icon: bool,
-    #[serde(default)]
-    public: bool,
-    /// The store's zstd copy and deltas of `latest`.
-    #[serde(default)]
-    transfer: Option<Transfer>,
-}
+// ---- wire types (appstore /api/apps/{slug}/changelog) ----
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Release {
@@ -70,6 +35,9 @@ struct Config {
     columns: u8,
     #[serde(default="enabled")]
     background_updates:bool,
+    /// Slugs of the apps that take beta updates.
+    #[serde(default)]
+    betas: BTreeSet<String>,
     #[serde(default="default_theme")]
     theme: egui_mobile_theme::ThemeConfig,
 }
@@ -86,7 +54,7 @@ fn default_columns() -> u8 {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { server_url: "https://appstore.shadowbroker.app".into(), api_key: String::new(), columns: default_columns(),background_updates:true,theme:default_theme() }
+        Self { server_url: "https://appstore.shadowbroker.app".into(), api_key: String::new(), columns: default_columns(),background_updates:true,betas:BTreeSet::new(),theme:default_theme() }
     }
 }
 
@@ -253,10 +221,10 @@ struct StoreApp {
     changelogs: std::collections::HashMap<String, Vec<Release>>,
     changelog_job: Job<Result<(String, Vec<Release>), String>>,
     expanded: Option<String>,
-    installed: std::collections::HashMap<String, i64>,
+    installed: std::collections::HashMap<String, Installed>,
     refresh: Job<Result<Catalog, String>>,
     download: Job<Result<(String, PathBuf, transfer::Outcome), String>>,
-    downloading: Option<String>,
+    downloading: Option<(String, Installed)>,
     progress: Progress,
     // After an install is handed to PackageInstaller, re-read versionCodes for a while.
     watch_until: Option<Instant>,
@@ -269,8 +237,8 @@ struct StoreApp {
     queue_failed: usize,
     /// Slug whose detail sheet is open.
     detail: Option<String>,
-    /// Expected new package version, when a version change can confirm a missing callback.
-    installing: Option<(String, i64)>,
+    /// Package and version being installed, when a version change can confirm a missing callback.
+    installing: Option<(String, Installed, i64)>,
 }
 
 impl StoreApp {
@@ -364,16 +332,33 @@ impl StoreApp {
         }
     }
 
-    fn has_update(&self, entry: &AppEntry) -> bool {
-        let Some(latest) = entry.latest.as_ref() else { return false };
-        self.installed
-            .get(&entry.package)
-            .is_some_and(|installed| *installed < latest.version_code as i64)
+    /// The build of `entry` this phone would install.
+    fn offer<'a>(&self, entry: &'a AppEntry) -> Option<Offer<'a>> {
+        entry.offer(self.cfg.betas.contains(&entry.slug))
     }
 
-    /// Apps whose published build is newer than what is installed.
+    fn has_update(&self, entry: &AppEntry) -> bool {
+        let Some(offer) = self.offer(entry) else { return false };
+        self.installed.get(&entry.package).is_some_and(|i| i.is_updated_by(offer.meta))
+    }
+
+    fn is_downloading(&self, slug: &str) -> bool {
+        self.downloading.as_ref().is_some_and(|(s, _)| s == slug)
+    }
+
+    /// Apps whose offered build is newer than what is installed.
     fn pending_updates(&self) -> Vec<&AppEntry> {
         self.apps.iter().filter(|a| self.has_update(a)).collect()
+    }
+
+    fn report_updates(&mut self) {
+        let n = self.apps.len();
+        let text = match self.pending_updates().len() {
+            0 => format!("{n} apps · everything is up to date"),
+            1 => format!("{n} apps · 1 update available"),
+            k => format!("{n} apps · {k} updates available"),
+        };
+        self.set_status(text, false);
     }
 
     fn queue_active(&self) -> bool {
@@ -438,14 +423,17 @@ impl StoreApp {
                 continue;
             }
             if let Some(code) = host.installed_version_code(&app.package) {
-                self.installed.insert(app.package.clone(), code);
+                let name = host.installed_version_name(&app.package).unwrap_or_default();
+                self.installed.insert(app.package.clone(), Installed { code, name });
             }
         }
         self.last_scan = Instant::now();
     }
 
     fn start_download(&mut self, ctx: egui::Context, host: &Host, entry: &AppEntry) {
-        let Some(meta) = entry.latest.clone() else { return };
+        let Some(offer) = self.offer(entry) else { return };
+        let (meta, transfer) = (offer.meta.clone(), offer.transfer.cloned());
+        let url = offer.url.map(str::to_owned);
         let Some(docs) = host.documents_dir() else {
             self.set_status("no app storage available", true);
             return;
@@ -459,20 +447,21 @@ impl StoreApp {
         let base = normalize_url(&self.cfg.server_url);
         let key = self.cfg.api_key.clone();
         let slug = entry.slug.clone();
-        let transfer = entry.transfer.clone();
         let installed = self
             .installed
             .get(&entry.package)
-            .copied()
+            .map(|i| i.code)
             .zip(host.installed_apk_path(&entry.package).map(PathBuf::from));
         self.progress.got.store(0, Ordering::Relaxed);
         self.progress.total.store(meta.size, Ordering::Relaxed);
         let progress = self.progress.clone();
+        let target = Installed { code: i64::try_from(meta.version_code).unwrap_or(i64::MAX), name: meta.version_name.clone() };
         let started = self.download.start(ctx, move || {
             let client = build_client(&key)?;
             let target = transfer::Target {
                 store: &base,
                 slug: &slug,
+                url: url.as_deref(),
                 size: meta.size,
                 sha256: &meta.sha256,
                 transfer: transfer.as_ref(),
@@ -482,7 +471,7 @@ impl StoreApp {
             Ok((slug, dest, outcome))
         });
         if started {
-            self.downloading = Some(entry.slug.clone());
+            self.downloading = Some((entry.slug.clone(), target));
             self.set_status(format!("downloading {}…", entry.name), false);
         } else {
             self.set_status("another download is still running", true);
@@ -495,22 +484,13 @@ impl StoreApp {
                 Ok((apps, icons,is_admin)) => {
                     self.is_admin=is_admin;
                     if !is_admin{self.access_open=false;self.access=Default::default();}
-                    let n = apps.len();
                     self.apps = apps;
                     if let Some(package)=self.requested_package.take() {
                         self.detail=self.apps.iter().find(|a|a.package==package).map(|a|a.slug.clone());
                     }
                     self.pending_icons = icons;
                     self.scan_installed(host);
-                    let pending = self.pending_updates().len();
-                    self.set_status(
-                        match pending {
-                            0 => format!("{n} apps · everything is up to date"),
-                            1 => format!("{n} apps · 1 update available"),
-                            k => format!("{n} apps · {k} updates available"),
-                        },
-                        false,
-                    );
+                    self.report_updates();
                 }
                 Err(e) => self.set_status(e, true),
             }
@@ -535,7 +515,7 @@ impl StoreApp {
             }
         }
         if let Some(result) = self.download.poll() {
-            self.downloading = None;
+            let target = self.downloading.take();
             match result {
                 Ok((slug, path, outcome)) => {
                     log::info!(
@@ -544,10 +524,11 @@ impl StoreApp {
                         outcome.wire_size,
                         if outcome.failed.is_empty() { String::new() } else { format!(" after {:?}", outcome.failed) }
                     );
-                    self.installing = self.apps.iter().find(|app| app.slug == slug).and_then(|app| {
-                        let target = i64::try_from(app.latest.as_ref()?.version_code).ok()?;
-                        let installed = self.installed.get(&app.package).copied().unwrap_or(0);
-                        (target > installed).then(|| (app.package.clone(), target))
+                    self.installing = target.and_then(|(_, target)| {
+                        let app = self.apps.iter().find(|app| app.slug == slug)?;
+                        let now = self.installed.get(&app.package);
+                        let before = now.map_or(0, |now| now.code);
+                        now.is_none_or(|now| *now != target).then(|| (app.package.clone(), target, before))
                     });
                     if !self.queue_active() {
                         self.set_status(format!("handing to the installer… ({} {})", outcome.route, fmt_size(outcome.wire_size)), false);
@@ -594,8 +575,8 @@ impl StoreApp {
             if Instant::now() > until {
                 self.watch_until = None;
                 self.scan_installed(host);
-                let updated = self.installing.take().is_some_and(|(package, target)| {
-                    self.installed.get(&package).is_some_and(|&code| code >= target)
+                let updated = self.installing.take().is_some_and(|(package, target, before)| {
+                    self.installed.get(&package).is_some_and(|now| now.confirms(&target, before))
                 });
                 if updated {
                     self.set_status("installed", false);
@@ -710,10 +691,10 @@ impl StoreApp {
 
 
     fn app_state(&self, entry: &AppEntry) -> AppState {
-        let installed = self.installed.get(&entry.package).copied();
-        let latest = entry.latest.as_ref().map(|m| m.version_code as i64);
-        match (installed, latest) {
-            (Some(i), Some(l)) if i < l => AppState::Update,
+        let installed = self.installed.get(&entry.package);
+        match (installed, self.offer(entry)) {
+            (Some(i), Some(o)) if i.is_updated_by(o.meta) => AppState::Update,
+            (Some(i), Some(o)) if i.is_past(o.meta) => AppState::Past,
             (Some(_), Some(_)) => AppState::Current,
             (Some(_), None) => AppState::Installed,
             (None, _) if entry.package.is_empty() => AppState::NoPackage,
@@ -740,9 +721,22 @@ impl StoreApp {
         }
     }
 
-    fn show_icon(&self, ui: &mut egui::Ui, entry: &AppEntry, side: f32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    /// The icon; a tap opens the app when it is installed.
+    fn show_icon(&self, ui: &mut egui::Ui, host: &Host, entry: &AppEntry, side: f32) {
+        let opens = self.installed.contains_key(&entry.package) && entry.package != OWN_PACKAGE && !self.is_downloading(&entry.slug);
+        let sense = if opens { egui::Sense::click() } else { egui::Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), sense);
         self.paint_icon(ui, entry, rect);
+        if !opens {
+            return;
+        }
+        let width = if resp.is_pointer_button_down_on() { 3.0 } else { 1.5 };
+        let color = egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Primary);
+        ui.painter().rect_stroke(rect, side * 0.22, egui::Stroke::new(width, color), egui::StrokeKind::Inside);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {}", entry.name)));
+        if resp.clicked() {
+            host.open_app(&entry.package);
+        }
     }
 
     /// Full app details: identity, state, release, install and changelog.
@@ -750,7 +744,7 @@ impl StoreApp {
         let state = self.app_state(entry);
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            self.show_icon(ui, entry, 64.0);
+            self.show_icon(ui, host, entry, 84.0);
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -765,6 +759,7 @@ impl StoreApp {
                 let (text, color) = match state {
                     AppState::Update => ("update available", egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Accent)),
                     AppState::Current => ("up to date", egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Success)),
+                    AppState::Past => ("newer than the published version", egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Info)),
                     AppState::Installed => ("installed", egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Success)),
                     AppState::NoPackage => ("no package name set", egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Danger)),
                     AppState::NotInstalled => ("not installed", ui.visuals().weak_text_color()),
@@ -773,14 +768,15 @@ impl StoreApp {
             });
         });
 
-        match &entry.latest {
-            Some(m) => {
+        let offer = self.offer(entry);
+        match offer {
+            Some(Offer { meta: m, transfer, .. }) => {
                 ui.add_space(6.0);
                 let delta = self
                     .installed
                     .get(&entry.package)
                     .filter(|_| self.has_update(entry))
-                    .and_then(|code| entry.transfer.as_ref()?.delta_for_code(*code))
+                    .and_then(|i| transfer?.delta_for_code(i.code))
                     .map(|d| format!(" · {} update", fmt_size(d.size)))
                     .unwrap_or_default();
                 ui.label(
@@ -793,16 +789,18 @@ impl StoreApp {
             }
             None => {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("nothing published").weak());
+                let text = if entry.beta_apk().is_some() { "not released yet" } else { "nothing published" };
+                ui.label(egui::RichText::new(text).weak());
             }
         }
+        self.beta_row(ui, host, entry);
 
         if !entry.notes.is_empty() {
             ui.label(egui::RichText::new(&entry.notes).small().color(ui.visuals().weak_text_color()));
         }
 
         ui.add_space(10.0);
-        let this_downloading = self.downloading.as_deref() == Some(entry.slug.as_str());
+        let this_downloading = self.is_downloading(&entry.slug);
         if this_downloading {
             let got = self.progress.got.load(Ordering::Relaxed);
             let total = self.progress.total.load(Ordering::Relaxed);
@@ -812,7 +810,7 @@ impl StoreApp {
                     .desired_width(ui.available_width())
                     .text(format!("{} / {}", fmt_size(got), fmt_size(total))),
             );
-        } else if entry.latest.is_some() {
+        } else if offer.is_some() {
             // Install left, changelog right.
             let open = self.expanded.as_deref() == Some(entry.slug.as_str());
             let gap = ui.spacing().item_spacing.x;
@@ -830,7 +828,7 @@ impl StoreApp {
                     egui::Button::new(text)
                 }
                 .min_size(egui::vec2(half, 46.0));
-                let can = host.can_install_packages() && !self.download.busy()
+                let can = state != AppState::Past && host.can_install_packages() && !self.download.busy()
                     && !self.queue_active() && self.watch_until.is_none();
                 if ui.add_enabled(can, install).clicked() {
                     self.start_download(ctx.clone(), host, entry);
@@ -874,6 +872,34 @@ impl StoreApp {
         }
     }
 
+    /// The app's beta switch, shown while a beta is out or its betas are on.
+    fn beta_row(&mut self, ui: &mut egui::Ui, host: &Host, entry: &AppEntry) {
+        let mut on = self.cfg.betas.contains(&entry.slug);
+        let beta = entry.beta_apk().map(|b| b.meta.version_name.as_str());
+        if beta.is_none() && !on {
+            return;
+        }
+        ui.add_space(6.0);
+        let installed = self.installed.get(&entry.package).map(|i| i.name.clone()).filter(|name| is_beta(name));
+        let idle = !self.download.busy() && !self.queue_active() && self.watch_until.is_none();
+        if ui.add_enabled(idle, egui::Checkbox::new(&mut on, "Beta updates")).changed() {
+            if on {
+                self.cfg.betas.insert(entry.slug.clone());
+            } else {
+                self.cfg.betas.remove(&entry.slug);
+            }
+            self.save_config(host);
+            self.report_updates();
+        }
+        let note = match (on, beta, installed) {
+            (true, Some(beta), _) => format!("You get betas; {beta} is the latest."),
+            (true, None, _) => "You get betas; none is out right now.".to_owned(),
+            (false, _, Some(name)) => format!("{name} stays until the next release. To go back sooner, uninstall it, which clears its data."),
+            (false, beta, None) => format!("{} is out. It replaces the installed version and keeps its data.", beta.unwrap_or_default()),
+        };
+        ui.label(egui::RichText::new(note).small().color(ui.visuals().weak_text_color()));
+    }
+
     /// One full-width glass card per row.
     fn show_app_card(&mut self, ui: &mut egui::Ui, host: &Host, entry: &AppEntry) {
         egui::Frame::new()
@@ -891,7 +917,7 @@ impl StoreApp {
     fn show_grid(&mut self, ui: &mut egui::Ui, entries: &[AppEntry], cols: usize) {
         let gap = 10.0;
         let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor().max(60.0);
-        let side = (w * 0.58).round();
+        let side = (w * 0.68).round();
         let h = 14.0 + side + 10.0 + 18.0 + 14.0;
         for row in entries.chunks(cols) {
             ui.horizontal(|ui| {
@@ -937,14 +963,14 @@ impl StoreApp {
         let galley = painter.layout_job(job);
         painter.galley(egui::pos2(rect.center().x, icon.bottom() + 10.0), galley, ui.visuals().text_color());
 
-        let downloading = self.downloading.as_deref() == Some(entry.slug.as_str());
+        let downloading = self.is_downloading(&entry.slug);
         let queued = self.queue.contains(&entry.slug);
         let badge = if queued {
             Some((egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Primary), icons::QUEUED, egui::Color32::BLACK))
         } else {
             match state {
                 AppState::Update => Some((egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Danger), icons::INSTALL, egui::Color32::WHITE)),
-                AppState::Current | AppState::Installed => {
+                AppState::Current | AppState::Past | AppState::Installed => {
                     Some((egui_mobile_theme::color(ui.ctx(), egui_mobile_theme::Role::Success), icons::CHECK, egui::Color32::from_rgb(6, 24, 24)))
                 }
                 _ => None,
@@ -987,6 +1013,8 @@ impl StoreApp {
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("app-detail")).show(ctx, |ui| {
             ui.set_width(width);
+            // The modal's area otherwise keeps last frame's height, so a taller sheet is cut off.
+            ui.set_max_height(screen.height() * 0.85);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 close = ui.add(egui::Button::new(icons::CLOSE).min_size(egui::vec2(40.0, 36.0))).clicked();
             });
@@ -1014,6 +1042,8 @@ impl StoreApp {
 enum AppState {
     Update,
     Current,
+    /// Newer than the offered build, such as a beta once betas are off.
+    Past,
     Installed,
     NoPackage,
     NotInstalled,

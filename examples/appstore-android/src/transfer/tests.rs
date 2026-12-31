@@ -539,6 +539,7 @@ fn go(
     let target = Target {
         store: &server.base,
         slug: "a",
+        url: None,
         size: r.new.len() as u64,
         sha256: &sha(&r.new),
         transfer: Some(t),
@@ -711,6 +712,7 @@ fn live_store_delta() {
     let target = Target {
         store: &store,
         slug: &slug,
+        url: None,
         size,
         sha256: &sha256,
         transfer: Some(&transfer),
@@ -727,6 +729,26 @@ fn live_store_delta() {
         out.failed
     );
     assert_eq!((out.route, got.as_str()), ("delta", sha256.as_str()));
+}
+
+#[test]
+fn a_beta_comes_from_its_own_path() {
+    let dir = scratch("beta");
+    let (stable, beta) = (b"stable".to_vec(), b"the beta".to_vec());
+    let server = Server::start(vec![("/a/app.apk", stable), ("/a/beta/app.apk", beta.clone())]);
+    let dest = dir.join("a.apk");
+    let target = Target {
+        store: &server.base,
+        slug: "a",
+        url: Some("/a/beta/app.apk"),
+        size: beta.len() as u64,
+        sha256: &sha(&beta),
+        transfer: None,
+        installed: None,
+    };
+    let out = run(download(&client(), &target, &dest, &Progress::default())).unwrap();
+    assert_eq!((out.route, std::fs::read(&dest).unwrap()), ("full", beta));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Decodes a local delta for a memory reading: `LOCAL_WIRE`, `LOCAL_BASE`, `LOCAL_SIZE`, `LOCAL_SHA`, `LOCAL_WINDOW`.

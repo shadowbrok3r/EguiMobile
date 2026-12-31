@@ -30,8 +30,12 @@ public final class StoreUpdateService extends Service {
                 for(int i=0;i<apps.length();i++) {
                     JSONObject app=apps.getJSONObject(i);
                     if(!pkg.equals(app.optString("package")))continue;
-                    JSONObject latest=app.optJSONObject("latest");
-                    if(latest!=null){result.putBoolean("known",true);result.putLong("version_code",latest.optLong("version_code"));result.putString("version_name",latest.optString("version_name"));}
+                    JSONObject build=StoreVersions.offered(app,config(this));
+                    if(build!=null){
+                        result.putBoolean("known",true);result.putLong("version_code",build.optLong("version_code"));result.putString("version_name",build.optString("version_name"));
+                        android.content.pm.PackageInfo installed=getPackageManager().getPackageInfo(pkg,0);
+                        result.putBoolean("update",StoreVersions.newer(build,code(installed),installed.versionName));
+                    }
                     break;
                 }
             } catch(Exception e) { android.util.Log.w("AppStoreUpdates","Lookup failed: "+e.getClass().getSimpleName()); }
@@ -52,6 +56,7 @@ public final class StoreUpdateService extends Service {
         JSONArray apps=fetchCatalog(new JSONObject(raw));
         cached=apps;cachedConfig=raw;cacheTime=SystemClock.elapsedRealtime();return apps;
     }
+    static long code(android.content.pm.PackageInfo info){return Build.VERSION.SDK_INT>=28?info.getLongVersionCode():info.versionCode;}
     static JSONObject config(android.content.Context context)throws Exception {
         return new JSONObject(new String(read(new FileInputStream(new File(context.getFilesDir(),"appstore/config.json")),65536),"UTF-8"));
     }

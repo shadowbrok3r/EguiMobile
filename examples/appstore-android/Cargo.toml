@@ -3,7 +3,8 @@ name = "appstore_android"
 # Android versionCode is derived from this: (1<<24)|(major<<16)|(minor<<8)|patch.
 # BUMP IT before every release build — the phone only offers an update whose code is strictly
 # greater than the installed one, so shipping twice at the same version is a silent no-op.
-version = "0.4.2"
+# A suffix (0.4.4-beta.1) publishes a beta instead; see PUBLISHING.md.
+version = "0.4.3"
 edition = "2024"
 publish = false
 
@@ -34,6 +35,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Orders betas, which share their release's versionCode.
+semver = "1"
 # Verify a downloaded APK against the checksum the store recorded when it was published.
 sha2 = { version = "0.10", default-features = false }
 # Decode the store's zstd copies and deltas (static libzstd through cc).

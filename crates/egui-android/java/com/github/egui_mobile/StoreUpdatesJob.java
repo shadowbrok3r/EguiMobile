@@ -4,7 +4,6 @@ import android.app.*;
 import android.app.job.*;
 import android.content.*;
 import android.content.pm.PackageInfo;
-import android.os.Build;
 import org.json.*;
 
 /** A periodic check covers every installed catalog app, including older APKs without the bridge. */
@@ -32,12 +31,11 @@ public final class StoreUpdatesJob extends JobService {
                     JSONArray apps=StoreUpdateService.fetchCatalog(cfg);
                     int count=0;
                     for(int i=0;i<apps.length();i++){
-                        JSONObject app=apps.getJSONObject(i),latest=app.optJSONObject("latest");
-                        if(latest==null)continue;
+                        JSONObject app=apps.getJSONObject(i),build=StoreVersions.offered(app,cfg);
+                        if(build==null)continue;
                         try{
                             PackageInfo installed=getPackageManager().getPackageInfo(app.getString("package"),0);
-                            long code=Build.VERSION.SDK_INT>=28?installed.getLongVersionCode():installed.versionCode;
-                            if(latest.optLong("version_code")>code)count++;
+                            if(StoreVersions.newer(build,StoreUpdateService.code(installed),installed.versionName))count++;
                         }catch(Exception ignored){}
                     }
                     if(active!=params)return;

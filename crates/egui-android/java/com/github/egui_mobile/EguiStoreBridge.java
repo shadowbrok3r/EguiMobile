@@ -46,8 +46,9 @@ final class EguiStoreBridge {
                 android.content.pm.PackageInfo info=activity.getPackageManager().getPackageInfo(activity.getPackageName(),0);
                 long installed=Build.VERSION.SDK_INT>=28?info.getLongVersionCode():info.versionCode;
                 long version=data.getLong("version_code",0);
-                if (version>installed) {
-                    String key="offer_"+version;
+                // Stores before 0.4.3 send no "update".
+                if (data.getBoolean("update",version>installed)) {
+                    String key="offer_"+version+"_"+data.getString("version_name","");
                     android.content.SharedPreferences prefs=activity.getPreferences(Context.MODE_PRIVATE);
                     if (force || System.currentTimeMillis()-prefs.getLong(key,0)>86400000L) {
                         prefs.edit().putLong(key,System.currentTimeMillis()).apply();

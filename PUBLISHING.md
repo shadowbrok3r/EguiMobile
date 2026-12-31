@@ -32,6 +32,24 @@ Two apps built on this framework live in their own repos and ship the same way w
 `comfyui-android`) and **RingDesigner** (`crates/ringdesigner-android` in the RingDesigner repo,
 slug `ringdesigner-android`).
 
+## Betas: try a build without releasing it
+
+Give the version a suffix and publish as usual:
+
+```
+version = "0.4.3-beta.1"
+```
+
+The script and CI send it to the app's beta slot. Only phones with **Beta updates** on for that app
+are offered it, and it installs over the released version and keeps its data. Number the next one
+`-beta.2`, and publish plain `0.4.3` when it is ready: everyone gets that, and the beta is retired.
+
+- Betas share their release's `versionCode`; the store tells them apart by name. Publishing the
+  same beta version again replaces the file but is not offered to phones that already have it.
+- Build the release from the plain version. The store refuses a beta's APK under another version.
+- Android never installs a lower `versionCode` over a higher one, so leaving a beta means waiting
+  for the next release or uninstalling the app, which clears its data.
+
 ## A brand-new app has to be created first
 
 `publish-appstore.sh` only uploads to an app the store already knows about. The first publish of a

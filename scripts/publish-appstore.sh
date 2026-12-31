@@ -8,6 +8,9 @@
 # the nearest target/release/apk/. With an .apk path: set AS_VERSION=M.m.p.
 # versionCode = (1<<24) | (major<<16) | (minor<<8) | patch  (cargo-apk2 rule).
 #
+# A version with a pre-release suffix (0.4.3-beta.1) is published as the app's beta: only
+# devices with "Beta updates" on for the app are offered it. Publishing 0.4.3 retires it.
+#
 # The launcher icon is extracted from the APK and uploaded so the store can show
 # it. The notes are recorded as a changelog entry server-side and prepended to
 # CHANGELOG.md; --commit also git-commits that file.
@@ -40,7 +43,7 @@ NOTES="${3:-}"
 if [ -d "$TARGET" ]; then
     MANIFEST="$TARGET/Cargo.toml"
     [ -f "$MANIFEST" ] || die "no Cargo.toml in $TARGET"
-    VERSION=$(sed -n 's/^version *= *"\([0-9.]*\)".*/\1/p' "$MANIFEST" | head -1)
+    VERSION=$(sed -n 's/^version *= *"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "$MANIFEST" | head -1)
     [ -n "$VERSION" ] || die "no version = \"M.m.p\" in $MANIFEST (workspace-inherited? pass the APK path and AS_VERSION instead)"
     CRATE=$(sed -n 's/^name *= *"\(.*\)".*/\1/p' "$MANIFEST" | head -1)
     APK_FILE="${CRATE//-/_}.apk"
@@ -62,7 +65,13 @@ else
     : "${CHANGELOG:=$(git -C "$(dirname "$APK")" rev-parse --show-toplevel 2>/dev/null || dirname "$APK")/CHANGELOG.md}"
 fi
 
-IFS=.- read -r MAJ MIN PAT _ <<< "$VERSION"
+# The store's path for this build's channel.
+case "${VERSION%%+*}" in
+    *-*) BASE="$AS_URL/$SLUG/beta" ;;
+    *) BASE="$AS_URL/$SLUG" ;;
+esac
+
+IFS=.-+ read -r MAJ MIN PAT _ <<< "$VERSION"
 : "${MAJ:?}" "${MIN:?}" "${PAT:?}"
 CODE=$(( (1 << 24) | (MAJ << 16) | (MIN << 8) | PAT ))
 
@@ -78,6 +87,11 @@ if [ -n "$AAPT2" ]; then
     if [ -n "$CODE_APK" ] && [ "$CODE_APK" != "$CODE" ]; then
         die "APK versionCode $CODE_APK != $CODE from $VERSION — rebuild the APK after bumping the version"
     fi
+    # Betas share their release's versionCode, so only the name tells their builds apart.
+    NAME_APK=$(printf '%s' "$BADGING" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | head -1 || true)
+    if [ -n "$NAME_APK" ] && [ "$NAME_APK" != "$VERSION" ] && [[ "$NAME_APK$VERSION" == *-* ]]; then
+        die "APK is version $NAME_APK, not $VERSION — rebuild the APK after changing the version"
+    fi
     # An APK without a launcher activity installs, reports as present, and has no
     # home-screen entry — indistinguishable from a failed install on the phone.
     if [ -n "$BADGING" ] && ! printf '%s' "$BADGING" | grep -q '^launchable-activity:'; then
@@ -90,7 +104,7 @@ fi
 urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$1"; }
 
 echo "publishing $APK"
-echo "  slug=$SLUG version=$VERSION code=$CODE"
+echo "  slug=$SLUG version=$VERSION code=$CODE$([ "$BASE" = "$AS_URL/$SLUG" ] || echo ' (beta)')"
 
 APK_SIZE=$(stat -c %s "$APK")
 # A proxy in front of the store may cap request bodies (Cloudflare's is 100 MB), so
@@ -102,21 +116,21 @@ if [ "$APK_SIZE" -le "$THRESHOLD" ]; then
     RESP=$(curl -sS --fail-with-body -X POST --data-binary "@$APK" \
         -H "x-api-key: $AS_KEY" \
         -H "Accept: application/json" \
-        "$AS_URL/$SLUG/upload-apk?version_code=$CODE&version_name=$(urlenc "$VERSION")&notes=$(urlenc "$NOTES")") \
+        "$BASE/upload-apk?version_code=$CODE&version_name=$(urlenc "$VERSION")&notes=$(urlenc "$NOTES")") \
         || die "upload failed: $RESP"
     echo "$RESP"
 else
     echo "  $(( APK_SIZE / 1048576 )) MB — uploading in ${CHUNK_MB} MB chunks"
     INIT=$(curl -sS --fail-with-body -X POST \
         -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
-        "$AS_URL/$SLUG/upload-init?version_code=$CODE&version_name=$(urlenc "$VERSION")&notes=$(urlenc "$NOTES")") \
+        "$BASE/upload-init?version_code=$CODE&version_name=$(urlenc "$VERSION")&notes=$(urlenc "$NOTES")") \
         || die "upload-init failed: $INIT"
     UPLOAD_ID=$(printf '%s' "$INIT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("upload_id",""))')
     [ -n "$UPLOAD_ID" ] || die "upload-init returned no upload_id: $INIT"
 
     abort_upload() {
         curl -sS -X POST -H "x-api-key: $AS_KEY" \
-            "$AS_URL/$SLUG/upload-abort?upload_id=$UPLOAD_ID" >/dev/null 2>&1 || true
+            "$BASE/upload-abort?upload_id=$UPLOAD_ID" >/dev/null 2>&1 || true
     }
     trap abort_upload EXIT
 
@@ -129,7 +143,7 @@ else
             | curl -sS --fail-with-body -X POST --data-binary @- \
                 -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
                 -H "Content-Type: application/octet-stream" \
-                "$AS_URL/$SLUG/upload-chunk?upload_id=$UPLOAD_ID&offset=$OFFSET") \
+                "$BASE/upload-chunk?upload_id=$UPLOAD_ID&offset=$OFFSET") \
             || die "chunk at offset $OFFSET failed: $CHUNK_RESP"
         OFFSET=$(printf '%s' "$CHUNK_RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("received",0))')
         [ "$OFFSET" -gt 0 ] || die "server reported no progress: $CHUNK_RESP"
@@ -138,7 +152,7 @@ else
 
     RESP=$(curl -sS --fail-with-body -X POST \
         -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
-        "$AS_URL/$SLUG/upload-finish?upload_id=$UPLOAD_ID") \
+        "$BASE/upload-finish?upload_id=$UPLOAD_ID") \
         || die "upload-finish failed: $RESP"
     trap - EXIT
     echo "$RESP"
@@ -147,6 +161,10 @@ fi
 # ---- launcher icon -------------------------------------------------------
 # Best-effort: an APK built without an icon resource simply has none, and the
 # store falls back to a letter tile.
+# A beta never replaces the icon the released app shows.
+if [ "$BASE" != "$AS_URL/$SLUG" ] && curl -sf -o /dev/null -H "x-api-key: $AS_KEY" "$AS_URL/$SLUG/icon.png"; then
+    NO_ICON=1
+fi
 if [ -z "${NO_ICON:-}" ] && [ -n "$AAPT2" ] && command -v unzip >/dev/null; then
     ICON_RES=$("$AAPT2" dump badging "$APK" 2>/dev/null \
         | sed -n "s/^application-icon-\([0-9]*\):'\(.*\)'$/\1 \2/p" \
@@ -178,8 +196,8 @@ if [ -z "${NO_ICON:-}" ] && [ -n "$AAPT2" ] && command -v unzip >/dev/null; then
 fi
 
 # ---- changelog -----------------------------------------------------------
-# The server already recorded this release; keep a copy in the repo too.
-if [ -n "$NOTES" ] && [ -n "$CHANGELOG" ] && [ -z "${NO_CHANGELOG:-}" ]; then
+# The server already recorded this release; keep a copy in the repo too. Betas have no entry.
+if [ "$BASE" = "$AS_URL/$SLUG" ] && [ -n "$NOTES" ] && [ -n "$CHANGELOG" ] && [ -z "${NO_CHANGELOG:-}" ]; then
     # Newest entry goes directly under the "# Changelog" title, not above it.
     python3 - "$CHANGELOG" "$VERSION" "$(date +%Y-%m-%d)" "$NOTES" <<'PY'
 import os, sys
