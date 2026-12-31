@@ -11,16 +11,25 @@
 # publisher states rather than parsing the module.
 #
 # Pass --all to walk a staging root and publish every plugin under it.
+# Pass --newer to skip plugins whose version isn't above the one in the store.
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
 
 ALL=0
-[ "${1:-}" = "--all" ] && { ALL=1; shift; }
+NEWER=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --all) ALL=1; shift ;;
+        --newer) NEWER=1; shift ;;
+        -*) die "unknown flag $1" ;;
+        *) break ;;
+    esac
+done
 
 [ -n "${AS_URL:-}" ] || die "set AS_URL (e.g. https://appstore.shadowbroker.app)"
 [ -n "${AS_KEY:-}" ] || die "set AS_KEY (an admin API key)"
-[ $# -ge 1 ] || die "usage: publish-plugin.sh [--all] <plugin-dir> [notes]"
+[ $# -ge 1 ] || die "usage: publish-plugin.sh [--all] [--newer] <plugin-dir> [notes]"
 
 DIR="${1%/}"
 NOTES="${2:-}"
@@ -31,6 +40,27 @@ urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.ar
 # `key = "value"` out of a manifest.toml, tolerating spacing.
 manifest_get() {
     sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*$/\1/p" "$1" | head -1
+}
+
+# Succeeds when <version> is above the store's, or the store lacks this build's cwasm.
+needs_publish() {
+    local key=""
+    [ ! -f "$1/plugin.cwasm" ] || key=$(tr -cd 'A-Za-z0-9' < "$1/plugin.cwasm.key")
+    STORE="$STORE" python3 - "$2" "$3" "$(sha256sum "$1/plugin.wasm" | cut -d' ' -f1)" "$key" <<'PY'
+import json, os, sys
+plugin, version, sha, key = sys.argv[1:5]
+def rank(v):
+    core, _, pre = v.split("+")[0].partition("-")
+    return [int(n) for n in core.split(".")], not pre, [(not x.isdigit(), int(x) if x.isdigit() else x) for x in pre.split(".")]
+live = next((p for p in json.loads(os.environ["STORE"])["plugins"] if p["id"] == plugin), None)
+if live is None or rank(version) > rank(live["version"]):
+    sys.exit(0)
+if live["sha256"] == sha:
+    sys.exit(0 if key and key not in live["cwasm_keys"] else 3)
+if live["version"] == version:
+    print(f"warning: {plugin} v{version} was rebuilt without a version bump", file=sys.stderr)
+sys.exit(3)
+PY
 }
 
 publish_one() {
@@ -54,6 +84,13 @@ publish_one() {
     [ -n "$version" ] || { echo "skip $dir — manifest has no version" >&2; return 0; }
     : "${abi:=1}"
 
+    if [ "$NEWER" = 1 ]; then
+        local rc=0
+        needs_publish "$dir" "$id" "$version" || rc=$?
+        [ "$rc" != 3 ] || { echo "$id v$version: nothing new to publish"; return 0; }
+        [ "$rc" = 0 ] || die "could not compare $id v$version with the store"
+    fi
+
     echo "publishing $id v$version"
     local q="version=$(urlenc "$version")&name=$(urlenc "$name")&abi_version=$abi"
     q="$q&description=$(urlenc "$description")&permissions=$(urlenc "$perms")&notes=$(urlenc "$NOTES")"
@@ -64,13 +101,15 @@ publish_one() {
 
     curl -sS --fail-with-body -X POST --data-binary "@$manifest" \
         -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
-        "$AS_URL/plugins/$id/manifest" >/dev/null && echo "  manifest uploaded"
+        "$AS_URL/plugins/$id/manifest" >/dev/null || die "manifest upload failed for $id"
+    echo "  manifest uploaded"
 
     # Optional icon, rendered from icon.svg by scripts/render-plugin-icons.sh.
     if [ -f "$dir/icon.png" ]; then
         curl -sS --fail-with-body -X POST --data-binary "@$dir/icon.png" \
             -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
-            "$AS_URL/plugins/$id/icon" >/dev/null && echo "  icon uploaded"
+            "$AS_URL/plugins/$id/icon" >/dev/null || die "icon upload failed for $id"
+        echo "  icon uploaded"
     fi
 
     # AOT build, only loadable by the runtime whose fingerprint produced it.
@@ -80,11 +119,16 @@ publish_one() {
         if [ -n "$key" ]; then
             curl -sS --fail-with-body -X POST --data-binary "@$dir/plugin.cwasm" \
                 -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
-                "$AS_URL/plugins/$id/cwasm?key=$(urlenc "$key")" >/dev/null \
-                && echo "  cwasm uploaded (key $key)"
+                "$AS_URL/plugins/$id/cwasm?key=$(urlenc "$key")" >/dev/null || die "cwasm upload failed for $id"
+            echo "  cwasm uploaded (key $key)"
         fi
     fi
 }
+
+if [ "$NEWER" = 1 ]; then
+    STORE=$(curl -sS --fail-with-body --retry 3 -H "x-api-key: $AS_KEY" -H "Accept: application/json" \
+        "$AS_URL/api/plugins") || die "could not list the store's plugins: $STORE"
+fi
 
 if [ "$ALL" = 1 ]; then
     found=0

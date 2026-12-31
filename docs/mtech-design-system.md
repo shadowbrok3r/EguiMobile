@@ -1622,7 +1622,7 @@ Android-only `mod app`, with the JSON copied into the app crate. Every snippet b
 way, and it is the only layout that works with a git dependency. Once `crates/mtech-ui` exists they
 can move into it as `themes::*`, with their `mtech_ui::` imports becoming `crate::` and the
 manifest gaining `serde_json` and egui's `serde` feature. Never put them under `plugins/`, where
-any change republishes every plugin (`.github/workflows/publish-plugins.yml:7-11`).
+any change starts the plugin publishing job (`.github/workflows/publish-plugins.yml:6-14`).
 
 A git dependency is the cheaper way to try the system in one app before vendoring; pin `rev`.
 

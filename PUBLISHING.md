@@ -131,8 +131,10 @@ scripts/publish-appstore.sh --commit <slug> <crate-dir> "what changed"
 **plugins-android**, and **privaxy-android** on a push to `main`/`master`, or on
 demand via *Actions → Publish to app store → Run workflow*.
 
-`.github/workflows/publish-plugins.yml` does the same for everything under
-`plugins/`, publishing each to the plugin store.
+`.github/workflows/publish-plugins.yml` publishes the prebuilt plugins committed in
+`plugins-dist/`, each only when its version is above the one in the plugin store. It
+builds nothing, so rebuild `plugins-dist/` after bumping a plugin's version; the run
+warns about any plugin whose `plugins/` and `plugins-dist/` versions differ.
 
 The version rule still applies, and CI enforces it politely: before building, the
 workflow asks the store what version it already has. If the crate version has not
@@ -155,8 +157,8 @@ Repository secrets used (already set): `AS_URL`, `AS_KEY`,
   `scripts/qnn-stage-libs.sh examples/scribe-android` and
   `scripts/speaker-stage.sh examples/scribe-android`.
 - **AOT `.cwasm` plugin builds** — an AOT artifact only loads in the exact wasmtime
-  build that produced it, so it has to be compiled by the host, not by CI. CI ships
-  the portable `.wasm`; hosts fall back to it automatically.
+  build that produced it, so it has to be compiled by the host, not by CI. CI uploads
+  the ones committed in `plugins-dist/`; other hosts fall back to the portable `.wasm`.
 
 ## Notes
 
