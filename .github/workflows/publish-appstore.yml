@@ -78,8 +78,13 @@ jobs:
       - name: Install NDK
         if: steps.gate.outputs.skip == 'false'
         run: |
-          sdkmanager --install "ndk;28.0.12674087" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.0.12674087" >> "$GITHUB_ENV"
+          ndk="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${ndk##*/}" "platforms;android-35" "build-tools;35.0.0"
+          # sdkmanager exits 0 when it skips a package whose license isn't accepted.
+          test -f "$ndk/source.properties"
+          # cargo-apk2 reads ANDROID_NDK_ROOT first, which the runner sets to its own NDK.
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           echo "$ANDROID_SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
 
@@ -87,7 +92,7 @@ jobs:
       - name: Install build tooling
         if: steps.gate.outputs.skip == 'false'
         run: |
-          cargo install cargo-apk2 --locked || cargo install cargo-apk2
+          cargo install --path patches/cargo-apk2 --locked
           cargo install --path crates/cargo-egui-mobile --locked
 
       # cargo-apk2 requires a release keystore; CI gets it from a secret.
@@ -97,6 +102,8 @@ jobs:
           mkdir -p "$HOME/.android"
           echo '${{ secrets.ANDROID_KEYSTORE_B64 }}' | base64 -d > "$HOME/.android/debug.keystore"
           test -s "$HOME/.android/debug.keystore"
+          # Overrides the path in the crates' signing metadata.
+          echo "CARGO_APK_RELEASE_KEYSTORE=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
 
       - name: Read version
         if: steps.gate.outputs.skip == 'false'
@@ -113,9 +120,9 @@ jobs:
         if: steps.gate.outputs.skip == 'false'
         id: check
         run: |
-          published=$(curl -sS -H "x-api-key: ${{ secrets.AS_KEY }}" -H 'Accept: application/json' \
+          published=$(curl -sSf --retry 3 -H "x-api-key: ${{ secrets.AS_KEY }}" -H 'Accept: application/json' \
             "${{ secrets.AS_URL }}/${{ matrix.slug }}/update.json" \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version_code") or 0)' || echo 0)
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version_code") or 0)')
           # A beta (0.4.3-beta.1) shares its release's code, so it is told apart by name.
           beta=$(curl -sS -H "x-api-key: ${{ secrets.AS_KEY }}" -H 'Accept: application/json' \
             "${{ secrets.AS_URL }}/${{ matrix.slug }}/beta/update.json" \
@@ -130,6 +137,8 @@ jobs:
       - name: Build APK
         if: steps.gate.outputs.skip == 'false' && steps.check.outputs.fresh == 'true'
         working-directory: examples/${{ matrix.app }}
+        env:
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           if [ -n "${{ matrix.features }}" ]; then
             cargo egui-mobile build -a --release --features ${{ matrix.features }}
