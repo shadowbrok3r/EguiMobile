@@ -4,7 +4,7 @@ name = "appstore_android"
 # BUMP IT before every release build — the phone only offers an update whose code is strictly
 # greater than the installed one, so shipping twice at the same version is a silent no-op.
 # A suffix (0.4.4-beta.1) publishes a beta instead; see PUBLISHING.md.
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 publish = false
 

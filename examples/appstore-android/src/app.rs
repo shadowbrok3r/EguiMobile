@@ -872,13 +872,10 @@ impl StoreApp {
         }
     }
 
-    /// The app's beta switch, shown while a beta is out or its betas are on.
+    /// The app's beta switch; a change re-reads the store.
     fn beta_row(&mut self, ui: &mut egui::Ui, host: &Host, entry: &AppEntry) {
         let mut on = self.cfg.betas.contains(&entry.slug);
         let beta = entry.beta_apk().map(|b| b.meta.version_name.as_str());
-        if beta.is_none() && !on {
-            return;
-        }
         ui.add_space(6.0);
         let installed = self.installed.get(&entry.package).map(|i| i.name.clone()).filter(|name| is_beta(name));
         let idle = !self.download.busy() && !self.queue_active() && self.watch_until.is_none();
@@ -890,12 +887,14 @@ impl StoreApp {
             }
             self.save_config(host);
             self.report_updates();
+            self.do_refresh(ui.ctx().clone());
         }
         let note = match (on, beta, installed) {
             (true, Some(beta), _) => format!("You get betas; {beta} is the latest."),
             (true, None, _) => "You get betas; none is out right now.".to_owned(),
+            (false, None, None) => "No beta is out right now.".to_owned(),
             (false, _, Some(name)) => format!("{name} stays until the next release. To go back sooner, uninstall it, which clears its data."),
-            (false, beta, None) => format!("{} is out. It replaces the installed version and keeps its data.", beta.unwrap_or_default()),
+            (false, Some(beta), None) => format!("{beta} is out. It replaces the installed version and keeps its data."),
         };
         ui.label(egui::RichText::new(note).small().color(ui.visuals().weak_text_color()));
     }
